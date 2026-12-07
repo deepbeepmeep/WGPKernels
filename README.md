@@ -52,6 +52,8 @@ reach 7-13%.
 - NVIDIA GPU with compute capability 7.5 or newer for the INT8 and FP8 kernels (RTX 20XX, Quadro RTX, T4, then RTX 30XX, 40XX, 50XX, A100,
   H100, B200 and later; GTX 16XX, without tensor cores, is untested), 8.0 or newer for the activation / convolution kernels, Windows or Linux
   x86_64.
+- LM decoding kernels: `lmparts` on RTX 50XX and RTX 40XX (its routed NVFP4 experts on RTX 50XX only), `fp8rows` on RTX 50XX,
+  `moe` from compute capability 8.9 (RTX 40XX, RTX 50XX).
 - PyTorch with CUDA, Python 3.10 or newer.
 - Driver: R570 or newer for the CUDA 12.8 builds (`+cu128`), R580 or newer for the CUDA 13 builds (`+cu130`).
 - Linux: glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later).
@@ -72,17 +74,17 @@ Pick the wheel matching your platform and CUDA stack. A wheel serves every Pytho
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-win_amd64.whl
 # Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-linux_x86_64.whl
 # Linux, PyTorch with CUDA 12.8
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Brocm100-py3-none-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.5.1/wgpkernels-1.5.1%2Brocm100-py3-none-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 ## Usage
@@ -120,6 +122,12 @@ and `wq8_gemm_at` entry points read their input rows and write their output rows
 counter being an int64 on the GPU that the loop advances: one captured chunk serves every chunk of a long input. A residual scale may
 change by span of rows (a gate per frame). `wq.linear_prepared_segments()` computes 2 to 4 linears of one prepared input in one GEMM
 (the q / k / v projections of a range of heads): the input is read once for all of them (CUDA; `wq.segments_supported()`).
+
+On GPUs of compute capability 9.0 or later (RTX 50XX among them), the few-token kernels (`small` path, ConvRot rotation) launch as
+programmatic dependents of the stream's previous kernel: they load their first weights while it finishes and wait for it before reading
+its output or writing anything. Results are unchanged; chains of small linears (the decoding passes of a language model) lose the idle
+time between launches. The environment variable `WGP_LLM_DISABLE=pdl`, set before the first call, turns these launches back into
+ordinary ones.
 
 ## FP8 block-scaled linears
 
@@ -176,6 +184,84 @@ attn.vsa_attention(q_int8, k_int8, v, out, lut, count, valid, q_scale, k_scale, 
 with ideas of Strata (MIT License, https://github.com/Niko1221/Strata).
 `forward_window` does the same for a decoding window of 1 to 8 tokens inside CUDA graphs: routing and copies are read on the GPU at each replay, activations
 take two INT8 per value. The i-quant codebooks come from ggml (MIT License).
+
+## LM decoding kernels
+
+These libraries serve the decoding passes of language models, where one to sixteen rows (a new token, or a token and the drafts being
+verified) go through every weight of the model at each step. WanGP's LM engine uses them; they are callable from any PyTorch program.
+All of them launch on PyTorch's current stream, allocate nothing beyond their outputs, read nothing back on the host and can be recorded
+in CUDA graphs. CUDA only.
+
+### `wgpkernels.lmparts`: decoding parts of Qwen4-35B-A3B
+
+The decoding and verification kernels of [qwengine](https://github.com/satellitedown/qwengine) (Apache License 2.0; sources, license
+and notice in `wgpkernels/lmparts/qwengine`), compiled behind a C interface of their own (`lm_parts.cu`):
+
+- row-scaled FP8 linears (`linear_fp8`: E4M3 codes with a BF16 scale per output row, BF16 activations, the weights widened onto the
+  16-bit tensor cores, FP32 accumulation) and BF16 linears (`linear_bf16`), each with a fused epilogue (store, SwiGLU, gated write into
+  residual streams, ...), for a closed registry of shapes: `registered(n, k, epilogue)`;
+- the read side of hyper-connections (`gr_norm_down`, `gr_norm`), Gated DeltaNet layers (`gdn_*`: decoding pass, verification with
+  fold, prompt pass), the DFlash2 drafter (`dflash_*`) and draft heads (`draft_head`);
+- token selection on the GPU for any vocabulary of 257 to 248,320 tokens: `sample` (top-k up to 20, top-p, min-p, temperature,
+  counter-based draws keyed by a seed and the position), `argmax`, and `speculative_accept` (acceptance of a block of drafts by
+  speculative sampling, which leaves the distribution of the emitted tokens unchanged);
+- the experts' routing (`moe_route`) and the routed NVFP4 experts (`moe_up`, `moe_down_combine`);
+- `linear_fp8_a8`: the FP8 projections on E4M3 activations (FP8 x FP8 tensor cores), for passes of many rows; never chosen by
+  `linear_fp8` (1 to 4 % of error per projection).
+
+One library holds an image for RTX 50XX (compute capability 12.0) and one for RTX 40XX (8.9). `capabilities(device)` returns what a
+device runs, a mask of `LINEAR`, `GR`, `GDN`, `DFLASH`, `HEAD`, `MOE`, `A8` and `ROUTE`: all of them on RTX 50XX; all but `MOE` (the
+routed NVFP4 experts need FP4 tensor cores) on RTX 40XX; 0 on every other GPU. On RTX 40XX the launches are ordinary ones (dependent
+launches need compute capability 9.0) and the FP8 x FP8 products of `linear_fp8_a8` are summed by blocks of 32 from zero, then in FP32
+(the accumulator of the FP8 tensor cores keeps 22 bits there). The RTX 40XX code was validated as its PTX compiled for an RTX 50XX,
+where its results equal those of the RTX 50XX image bit for bit (`linear_fp8_a8` aside, whose sums are ordered differently); it has not
+been run on an RTX 40XX yet.
+
+```python
+from wgpkernels import lmparts
+
+if lmparts.capabilities(device) & lmparts.LINEAR and lmparts.registered(n, k, lmparts.STORE_BF16):
+    out = torch.empty(x.shape[0], n, dtype=torch.bfloat16, device=device)
+    lmparts.linear_fp8(x, codes, scales, lmparts.STORE_BF16, out)   # x BF16 [rows, k], codes E4M3 bytes [n, k], scales BF16 [n]
+if lmparts.capabilities(device) & lmparts.HEAD:
+    config = lmparts.sampling_config(temperature=0.7, top_k=20, top_p=0.95, min_p=0.0, seed=1234, device=device)
+    tokens = lmparts.sample(logits, config, positions, lmparts.PURPOSE_DECODE, torch.empty(rows, dtype=torch.int32, device=device),
+                            lmparts.sampling_workspace(rows, device))   # logits float32 [rows, vocabulary]
+```
+
+### `wgpkernels.fp8rows`: row-scaled FP8 linears of any size
+
+`fp8rows.rows(x, codes, scale)` computes `y[t][n] = scale[n] * sum_k e4m3(codes[n][k]) * x[t][k]` for 1 to 16 rows of BF16 or FP32
+activations and a weight of any number of rows whose width is a multiple of 256 (no registry of shapes): FP32 products and sums in one
+fixed order per token, the weight read once for all the rows. A row of a window gives the bits of that row computed alone, so that
+verifying drafts does not change what a model would have decoded without them. RTX 50XX (compute capability 12.0 or later): the caller
+checks the device. It follows the structure of qwengine's row-scaled FP8 kernels (Apache License 2.0), with the sizes as launch
+arguments.
+
+```python
+from wgpkernels import fp8rows
+
+if fp8rows.available() and fp8rows.supported(x, codes, scale):
+    y = fp8rows.rows(x, codes, scale)   # x [tokens, k], codes E4M3 or uint8 [n, k], scale [n] -> [tokens, n]
+```
+
+### `wgpkernels.moe`: NVFP4 routed experts
+
+The routed experts (SwiGLU) of a decoding pass or verification window for NVFP4 checkpoints (E2M1 codes, an E4M3 scale per 16 values, a
+float32 factor per matrix), on the tensor cores: each distinct expert of a window is read once for every token routed to it, and a row's
+float32 result depends only on its own token. The experts are read in place through a table of addresses (`[experts, 6]`: gate | up codes
+with interleaved rows, down codes, their block scales, the two factors; zeros for an expert without a GPU copy). The library holds
+kernels for the expert sizes of `moe.shapes()` (hidden 2048, intermediate 512, top 8: Qwen4-35B-A3B); `moe.supported(hidden,
+intermediate, topk)` tells whether a size is among them. Compute capability 8.9 or later (RTX 40XX, RTX 50XX); the codes are converted by
+the FP4 instructions of RTX 50XX where they exist and by an exact table elsewhere. A port of qwengine's NVFP4 expert kernels (Apache
+License 2.0).
+
+```python
+from wgpkernels import moe
+
+if moe.supported(2048, 512, 8):
+    y = moe.nvfp4_moe(x, ids, probabilities, pointers, 512)   # x float32 [tokens, 2048], ids / probabilities [tokens, 8] -> float32 [tokens, 2048]
+```
 
 ## Building from source
 
@@ -239,6 +325,9 @@ python -m wgpkernels.build --library ops         # SM80+ targets for activation/
 python -m wgpkernels.build --library fp8         # SM75+ targets for the FP8 kernels (--hip <ROCm SDK root> for RDNA4)
 python -m wgpkernels.build --library attn        # SM80+ targets for the VSA attention kernels (CUDA only)
 python -m wgpkernels.build --library experts     # SM80+ targets for the routed experts kernels (CUDA only)
+python -m wgpkernels.build --library lmparts --work <folder>  # LM decoding parts: RTX 50 (sm_120a) and RTX 40 (sm_89) images; objects kept in <folder>
+python -m wgpkernels.build --library fp8rows     # row-scaled FP8 linears (SM120+)
+python -m wgpkernels.build --library moe         # NVFP4 routed experts (SM89+)
 python -m wgpkernels.build --arch 120 --verbose  # one architecture, with register and spill report
 python -m wgpkernels.build --hip <ROCm SDK root> # AMD gfx1200 and gfx1201 with ROCm 10's hipcc
 pip install -e .                                 # editable install using the library built in place
@@ -253,3 +342,9 @@ WGPKERNELS_VARIANT=cu130 python -m pip wheel . --no-deps --no-build-isolation -w
 ## License
 
 Apache License 2.0, see [LICENSE.txt](LICENSE.txt).
+
+Third-party kernels, each under the Apache License 2.0 with its own notices:
+- `wgpkernels/lmparts/qwengine`: kernels of [qwengine](https://github.com/satellitedown/qwengine), with its `LICENSE` and `NOTICE` (which
+  lists the projects qwengine derives from and the modifications made for WGPKernels; every modified file carries a notice line).
+  `wgpkernels/fp8rows` and `wgpkernels/moe` are written for WGPKernels after qwengine's kernels, as their headers say.
+- `wgpkernels/attn/sparge`: SpargeAttn / SageAttention 2, with its `LICENSE`.

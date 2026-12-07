@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - Apache License 2.0 (see LICENSE.txt)
 """Ahead-of-time build of the kernel libraries, written next to their sources:
 python -m wgpkernels.build [--library int8] [--arch 120] [--output PATH] [--verbose]
+LM decoding parts: python -m wgpkernels.build --library lmparts [--work FOLDER] [--arch 120a,89] [--ptx]
 AMD (HIP): python -m wgpkernels.build --hip <ROCm SDK root, holding bin/hipcc> [--arch gfx1201]"""
 import argparse
 import os
@@ -15,10 +16,11 @@ PACKAGE = Path(__file__).resolve().parent
 # SASS for every listed architecture plus PTX for the newest, so later GPUs JIT once. Turing (sm_75) runs the INT8 kernels with synchronous copies and m8n8k16 MMAs,
 # and the FP8 kernels on E4M3 decoded to FP16 (E4M3 tensor cores from sm_89); the activation / convolution, VSA attention and experts libraries need SM80.
 DEFAULT_ARCHS = "all"
-MIN_ARCH = {"int8": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80}
+MIN_ARCH = {"int8": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80, "fp8rows": 120, "moe": 89}  # fp8rows: its E4M3 conversions and launch choices were written on RTX 50; moe: its E4M3 scale conversions
+FEATURE_ARCHS = {"moe": (100, 120, 121)}  # images built for the architecture-specific feature set (sm_120a ...), which run on that architecture only: moe's E2M1 conversions
 DEFAULT_HIP_ARCHS = "gfx1200,gfx1201"  # RDNA4: the AMD targets need rocWMMA's gfx12 WMMA
 # library name -> CUDA source, relative to the package
-LIBRARIES = {"int8": "int8/int8_gemm.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu"}
+LIBRARIES = {"int8": "int8/int8_gemm.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu", "fp8rows": "fp8rows/fp8_rows.cu", "moe": "moe/moe.cu"}
 
 
 def library_file(name):
@@ -52,7 +54,7 @@ def build(name="int8", archs=DEFAULT_ARCHS, output=None, nvcc="nvcc", verbose=Fa
     archs = sorted({int(a) for a in str(archs).split(",")})
     target = Path(output or library_file(name)).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    flags = [f"-gencode=arch=compute_{a},code=sm_{a}" for a in archs] + [f"-gencode=arch=compute_{archs[-1]},code=compute_{archs[-1]}"]
+    flags = [f"-gencode=arch=compute_{a}{f},code=sm_{a}{f}" for a in archs for f in ("a" if a in FEATURE_ARCHS.get(name, ()) else "",)] + [f"-gencode=arch=compute_{archs[-1]},code=compute_{archs[-1]}"]
     # Static CUDA runtime and C runtime: the library depends on the driver only, not on a PyTorch or toolkit version.
     # Linux: hidden symbols except the API, so that no template static (GNU unique) is shared with another copy of the library.
     flags += ["-Xcompiler", "/MT" if os.name == "nt" else "-fPIC,-fvisibility=hidden", "--cudart", "static", "--threads", "0"]  # architectures in parallel
@@ -62,8 +64,57 @@ def build(name="int8", archs=DEFAULT_ARCHS, output=None, nvcc="nvcc", verbose=Fa
     env = _msvc_environment() if os.name == "nt" else os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="wgpkernels-build-") as work:
         built = Path(work) / target.name
-        subprocess.run([nvcc, "-shared", "-O3", "-std=c++17", "-lineinfo", *flags, str(PACKAGE / LIBRARIES[name]), "-o", str(built)], cwd=work, env=env, check=True)
+        subprocess.run([nvcc, "-shared", "-O3", "-std=c++17", "-lineinfo", *flags, LIBRARIES[name], "-o", str(built)], cwd=PACKAGE, env=env, check=True)  # a relative source: its full path stays out of the library
         shutil.copyfile(built, target)
+    return target
+
+
+# lmparts: the decoding kernels of qwengine (lmparts/qwengine/src: C++20, written for sm_120a) behind the C interface of lmparts/lm_parts.cu. One library holds the
+# code of RTX 50 (sm_120a: the reference's kernels as they are) and of RTX 40 (sm_89: what lmparts/lm_arch.h says of that image).
+LMPARTS_SOURCES = ("lm_parts.cu", "qwengine/src/kernels/linear/linear_fp8.cpp", "qwengine/src/kernels/linear/linear_bf16.cu", "qwengine/src/kernels/linear/fp8/fp8_a8.cu",
+                   "qwengine/src/kernels/linear/fp8/shapes/*.cu", "qwengine/src/kernels/gr/gr.cu", "qwengine/src/kernels/moe/moe_decode.cu", "qwengine/src/kernels/dflash/dflash.cu",
+                   "qwengine/src/kernels/gdn/conv.cu", "qwengine/src/kernels/gdn/norm.cu", "qwengine/src/kernels/gdn/recurrent.cu", "qwengine/src/kernels/gdn/prefill.cu",
+                   "qwengine/src/kernels/gdn/storage.cpp", "qwengine/src/kernels/head/sampling.cu", "qwengine/src/kernels/head/speculative_round.cu", "qwengine/src/kernels/head/argmax.cu")
+LMPARTS_ARCHS = "120a,89"
+
+
+def lmparts_file():
+    return PACKAGE / "lmparts" / ("wgp_lmparts.dll" if os.name == "nt" else "libwgp_lmparts.so")
+
+
+def build_lmparts(output=None, nvcc="nvcc", work=None, jobs=6, verbose=False, archs=LMPARTS_ARCHS, ptx=False):
+    """Builds the lmparts library: every source to an object in `work` (kept between builds, a folder per set of architectures: only the sources changed since are compiled
+    again), then the link. ptx: the PTX of the architectures in place of their machine code, a test library that a later GPU compiles when it loads it (the way to run
+    the sm_89 code on an RTX 50: `--arch 89 --ptx`)."""
+    from concurrent.futures import ThreadPoolExecutor
+    root = PACKAGE / "lmparts"
+    archs = [arch.strip() for arch in str(archs).split(",")]
+    sources = [path for pattern in LMPARTS_SOURCES for path in sorted(root.glob(pattern))]
+    headers = max(path.stat().st_mtime for path in root.rglob("*") if path.suffix in (".h", ".cuh"))
+    target = Path(output or lmparts_file()).resolve()
+    work = Path(work or tempfile.mkdtemp(prefix="wgpkernels-lmparts-")) / "_".join(("ptx" if ptx else "sm") + arch for arch in archs)
+    work.mkdir(parents=True, exist_ok=True)
+    env = _msvc_environment() if os.name == "nt" else os.environ.copy()
+    flags = ["-O3", "-std=c++20", "--expt-relaxed-constexpr", *(f"-gencode=arch=compute_{arch},code={'compute' if ptx else 'sm'}_{arch}" for arch in archs),
+             *(f"-DWGL_IMAGE_{arch.rstrip('a')}" for arch in archs), *(["-DWGL_PTX"] if ptx else []),  # the host code's view of the images (lm_arch.h)
+             "-I", "qwengine/src", "-I", ".", "-DNDEBUG", "-DNOMINMAX", "-DQWENGINE_E2M1_VIA_F16",  # the last: NVFP4 codes decoded through FP16 (CUDA 13.1's ptxas has no E2M1 conversion)
+             "-Xcompiler", f"/MT,/Zc:preprocessor,/EHsc,/d1trimfile:{root}{os.sep}" if os.name == "nt" else "-fPIC,-fvisibility=hidden"]  # /d1trimfile: __FILE__ relative to the library folder (MSVC makes it a full path)
+    if verbose:
+        flags += ["-Xptxas", "-v"]
+
+    def compile_one(source):
+        obj = work / (source.relative_to(root).as_posix().replace("/", "_") + (".obj" if os.name == "nt" else ".o"))
+        if not obj.exists() or obj.stat().st_mtime < max(source.stat().st_mtime, headers):
+            subprocess.run([nvcc, "-c", *flags, source.relative_to(root).as_posix(), "-o", str(obj)], cwd=root, env=env, check=True)  # relative sources and include folders: no local path in the messages
+        return obj
+
+    with ThreadPoolExecutor(jobs) as pool:
+        objects = list(pool.map(compile_one, sources))
+    built = work / target.name
+    # Linux: the C++ runtime linked in and hidden, so that the library asks nothing of the system's libstdc++ (its version follows the distribution)
+    runtime = [] if os.name == "nt" else ["-Xcompiler", "-static-libstdc++,-static-libgcc", "-Xlinker", "--exclude-libs,ALL", "-Xlinker", "--strip-debug"]
+    subprocess.run([nvcc, "-shared", "--cudart", "static", *flags, *runtime, *map(str, objects), "-o", str(built)], cwd=work, env=env, check=True)
+    shutil.copyfile(built, target)
     return target
 
 
@@ -73,8 +124,8 @@ def build_hip(name="int8", archs=DEFAULT_HIP_ARCHS, output=None, rocm=None, verb
         raise ValueError("The ops library uses NVIDIA WMMA; use the independent Triton/PyTorch operations on HIP")
     if name == "attn":
         raise ValueError("The VSA attention library is CUDA-only (SageAttention-derived PTX); WanGP falls back to its Triton path on HIP")
-    if name == "experts":
-        raise ValueError("The experts library has no HIP build")
+    if name in ("experts", "fp8rows", "moe"):
+        raise ValueError(f"The {name} library has no HIP build")
     rocm = Path(rocm)
     target = Path(output or library_file(name)).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -89,22 +140,25 @@ def build_hip(name="int8", archs=DEFAULT_HIP_ARCHS, output=None, rocm=None, verb
     hipcc = rocm / "bin" / ("hipcc.exe" if os.name == "nt" else "hipcc")
     with tempfile.TemporaryDirectory(prefix="wgpkernels-build-") as work:
         built = Path(work) / target.name
-        subprocess.run([str(hipcc), "-shared", "-O3", "-std=c++17", *flags, "-x", "hip", str(PACKAGE / LIBRARIES[name]), "-o", str(built)],
-                       cwd=work, env=env, check=True)
+        subprocess.run([str(hipcc), "-shared", "-O3", "-std=c++17", *flags, "-x", "hip", LIBRARIES[name], "-o", str(built)], cwd=PACKAGE, env=env, check=True)
         shutil.copyfile(built, target)
     return target
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", default="int8", choices=sorted(LIBRARIES))
-    parser.add_argument("--arch", default=None, help="all supported targets (default: SM75+ for int8 / fp8, SM80+ for ops / attn), comma separated SM versions (CUDA), or gfx targets (HIP)")
+    parser.add_argument("--library", default="int8", choices=sorted(LIBRARIES) + ["lmparts"])
+    parser.add_argument("--work", type=Path, default=None, help="lmparts: the folder of its objects, kept between builds")
+    parser.add_argument("--arch", default=None, help="all supported targets (default: SM75+ for int8 / fp8, SM80+ for ops / attn; 120a,89 for lmparts), comma separated SM versions (CUDA), or gfx targets (HIP)")
+    parser.add_argument("--ptx", action="store_true", help="lmparts: a test library of PTX for the architectures of --arch (e.g. --arch 89: the RTX 40 code, run by a later GPU)")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--nvcc", default="nvcc")
     parser.add_argument("--hip", default=None, help="ROCm SDK root: build for AMD GPUs with its hipcc")
     parser.add_argument("--verbose", action="store_true", help="print register and shared memory usage")
     args = parser.parse_args()
-    if args.hip:
+    if args.library == "lmparts":
+        print(f"Built {build_lmparts(args.output, args.nvcc, args.work, verbose=args.verbose, archs=args.arch or LMPARTS_ARCHS, ptx=args.ptx)}")
+    elif args.hip:
         print(f"Built {build_hip(args.library, args.arch or DEFAULT_HIP_ARCHS, args.output, args.hip, args.verbose)}")
     else:
         print(f"Built {build(args.library, args.arch or DEFAULT_ARCHS, args.output, args.nvcc, args.verbose)}")

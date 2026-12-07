@@ -1,0 +1,61 @@
+qwengine
+A C++/CUDA inference engine for Qwen4-35B-A3B on one RTX 5090 (Blackwell sm_120a).
+
+qwengine is derived in part from fngine, ingine, and Cinference (which is derived
+from NInfer). Files copied or adapted from those projects carry a header noting
+their origin. The Apache License, Version 2.0 text is retained unchanged in LICENSE.
+
+fngine
+https://github.com/satellitedown/fngine
+Distributed under the Apache License, Version 2.0.
+
+ingine
+https://github.com/satellitedown/ingine-batch
+https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
+Distributed under the Apache License, Version 2.0.
+
+Cinference
+https://github.com/satellitedown/cinference
+Distributed under the Apache License, Version 2.0.
+
+NInfer (by Neroued and its contributors)
+https://github.com/Neroued/ninfer
+Distributed under the Apache License, Version 2.0.
+
+Modifications by qwengine: retargeted to Qwen4-35B-A3B (hidden size 2048, four
+gated-residual streams with low-rank 256, 30 Gated DeltaNet layers and 10 sparse
+attention layers, 256 GPU-resident NVFP4 routed experts per layer, FP8-E4M3
+RAM/mmap-backed PLE n-gram table, FP8-row dense weights, and MTP + prompt-lookup
+speculative decoding) loaded directly from Hugging Face safetensors directories.
+
+Vendored dependencies retain their original copyright and license notices:
+- cpp-httplib: third_party/cpp-httplib/LICENSE
+  Copyright (c) 2017 yhirose; MIT License.
+- llama-jinja: third_party/llama-jinja/LICENSE
+  Copyright (c) 2023-2026 The ggml authors; MIT License.
+- nlohmann/json: third_party/nlohmann/LICENSE.MIT
+  Copyright (c) 2013-2025 Niels Lohmann; MIT License.
+- spdlog: third_party/spdlog/LICENSE
+  Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT License.
+  Its bundled fmt code also retains its own copyright and MIT license notices.
+- utf8proc: third_party/utf8proc/LICENSE.md
+  Includes the original Public Software Group and subsequent contributor
+  notices, along with the Unicode data notices reproduced in that file.
+
+No model weights are included in this source distribution. The Qwen4-35B-A3B
+base weights and the Integral-Inference/Qwen4-35B-A3B-NVFP4 quantization
+carry their own licenses and notices.
+
+WanGP modifications (2026, DeepBeepMeep)
+----------------------------------------
+This copy is modified for WanGP from qwengine at commit 29f025d: a Windows build (src/core/platform.*, scripts/build_windows.py, MSVC and
+CUDA 13.1 adjustments), the engine checkpoint file (src/model/weights.*), and the GGUF IQ4_NL n-gram table as a source of the per-layer
+n-gram embedding (src/io/ple_store.*). Each modified file carries a notice line; the files written for WanGP carry its license line.
+
+WGPKernels modifications (2026, DeepBeepMeep)
+---------------------------------------------
+The kernels under src/kernels are compiled into WGPKernels' LM decoding parts library (lmparts) behind its own C interface. Modified for it, each file with a
+notice line: the token selection kernels take the row stride of the logits (src/kernels/head), and the library holds an image for RTX 40 (sm_89) beside the one
+for RTX 50 (src/kernels/common/pdl.cuh and mma.cuh, src/kernels/gr/gr.cu, src/kernels/moe/moe_decode.cu, src/kernels/linear/fp8/fp8_a8.cu). Two lines differ
+with the CUDA 12 toolkit, which CUDA 13 compiles as before: a constant of src/kernels/gdn/recurrent.cu is declared without constexpr under MSVC, and
+src/kernels/gdn/causal_conv1d.cuh holds the position of a convolution tap of the prompt pass in 64 bits.

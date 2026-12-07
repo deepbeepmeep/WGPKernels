@@ -25,9 +25,50 @@ using __nv_bfloat162 = __hip_bfloat162;
 #define WGP_AMD 0
 #endif
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <type_traits>
 
 #define DEVICE __device__ __forceinline__
+
+// Programmatic dependent launch (NVIDIA, compute capability 9.0 and later): a kernel launched by pdl_launch starts while the kernel before
+// it in the stream is still running. It calls pdl_wait before reading what another kernel writes or writing anything, and pdl_trigger to let
+// its successor start. Elsewhere both are no-ops and pdl_launch is a plain launch. WGP_LLM_DISABLE=pdl turns the launch attribute off.
+DEVICE void pdl_wait() {
+#if !WGP_AMD && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+DEVICE void pdl_trigger() {
+#if !WGP_AMD && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+template<typename... Params, typename... Args>
+int pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, size_t shared, cudaStream_t stream, Args... args) {
+#if !WGP_AMD
+    // the kernel's loaded image must wait in pdl_wait: compiled for 9.0 or later (a kernel JIT-compiled from older PTX has no wait)
+    static const bool disabled = [] { const char* value = getenv("WGP_LLM_DISABLE"); return value && strstr(value, "pdl"); }();
+    cudaFuncAttributes attributes = {};
+    if (!disabled && cudaFuncGetAttributes(&attributes, kernel) == cudaSuccess && attributes.ptxVersion >= 90) {
+        cudaLaunchAttribute attribute;
+        attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attribute.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t config = {};
+        config.gridDim = grid;
+        config.blockDim = block;
+        config.dynamicSmemBytes = shared;
+        config.stream = stream;
+        config.attrs = &attribute;
+        config.numAttrs = 1;
+        return int(cudaLaunchKernelEx(&config, kernel, static_cast<Params>(args)...));
+    }
+#endif
+    kernel<<<grid, block, shared, stream>>>(static_cast<Params>(args)...);
+    return int(cudaGetLastError());
+}
 
 // Butterfly exchange within a 32-lane warp (an RDNA wave32).
 DEVICE float shfl_xor(float v, int lane_mask) {
@@ -1071,6 +1112,7 @@ __global__ void __launch_bounds__(256) w8a16_small(const T* __restrict__ x, int6
                 wb[u][v] = in && ok1 ? ldg_stream(w1 + cc * CHUNK + 16 * v) : make_uint4(0, 0, 0, 0);
             }
         }
+        pdl_wait();  // the activations come from the kernels before: the first chunks' weights load meanwhile (at once after the first wait)
         #pragma unroll
         for (int u = 0; u < UNROLL; ++u) {
             // No early exit: chunks past the range have zero weights and activations (an exit would stop load hoisting).
@@ -1105,6 +1147,8 @@ __global__ void __launch_bounds__(256) w8a16_small(const T* __restrict__ x, int6
             }
         }
     }
+    pdl_wait();  // a warp without chunks, before any write
+    pdl_trigger();
     // acc[mt]: (channel g, tokens 2t, 2t+1) and (channel g + 8, same tokens) of token block mt. Fixed-order reductions.
     #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -1699,9 +1743,8 @@ API void wq8_small_workspace(int m, int n, int k, int sms, int64_t* sizes) {
 template<class T, int MT, int V> int launch_small(const void* x, int64_t ldx, const int8_t* w, const float* sw, const void* bias, const void* residual,
                                                   const void* rscale, void* y, int m, int n, int k, int sms, float* slots, int* counters, cudaStream_t stream) {
     const dim3 grid((n + 15) / 16, small_splits(n, k, V, sms));
-    w8a16_small<T, MT, 4, V><<<grid, 256, 0, stream>>>(static_cast<const T*>(x), ldx, w, sw, static_cast<const T*>(bias), static_cast<const T*>(residual),
-                                                      static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k, grid.y > 1 ? slots : nullptr, counters);
-    return int(cudaGetLastError());
+    return pdl_launch(w8a16_small<T, MT, 4, V>, grid, dim3(256), 0, stream, static_cast<const T*>(x), ldx, w, sw, static_cast<const T*>(bias),
+                      static_cast<const T*>(residual), static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k, grid.y > 1 ? slots : nullptr, counters);
 }
 
 template<class T> int dispatch_lines(const void* x, int64_t ldx, const int8_t* w, const float* sw, const void* bias, const void* residual,
@@ -1814,6 +1857,8 @@ __global__ void __launch_bounds__(128) gemv_lines(const T* __restrict__ x, int64
 template<class T, int GROUP>
 __global__ void __launch_bounds__(256) rotate_groups(const T* __restrict__ x, T* __restrict__ out, int k, int64_t ldx) {
     __shared__ float v[256];
+    pdl_trigger();  // the GEMV after it loads its weights meanwhile
+    pdl_wait();
     const int i = threadIdx.x, index = blockIdx.x * 256 + i;
     v[i] = index < k ? to_float(x[int64_t(blockIdx.y) * ldx + index]) : 0.f;
     __syncthreads();
@@ -1861,11 +1906,10 @@ template<class T> int dispatch_rotate_groups(const void* x, void* out, int m, in
     auto src = static_cast<const T*>(x);
     auto dst = static_cast<T*>(out);
     const dim3 grid((k + 255) / 256, m);
-    if (group == 16) rotate_groups<T, 16><<<grid, 256, 0, stream>>>(src, dst, k, ldx);
-    else if (group == 64) rotate_groups<T, 64><<<grid, 256, 0, stream>>>(src, dst, k, ldx);
-    else if (group == 256) rotate_groups<T, 256><<<grid, 256, 0, stream>>>(src, dst, k, ldx);
-    else return -1;
-    return int(cudaGetLastError());
+    if (group == 16) return pdl_launch(rotate_groups<T, 16>, grid, dim3(256), 0, stream, src, dst, k, ldx);
+    if (group == 64) return pdl_launch(rotate_groups<T, 64>, grid, dim3(256), 0, stream, src, dst, k, ldx);
+    if (group == 256) return pdl_launch(rotate_groups<T, 256>, grid, dim3(256), 0, stream, src, dst, k, ldx);
+    return -1;
 }
 
 API int wq8_rotate_groups(const void* x, void* out, int m, int k, int64_t ldx, int dtype, int group, cudaStream_t stream) {
