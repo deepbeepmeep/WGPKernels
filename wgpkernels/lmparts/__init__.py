@@ -8,8 +8,9 @@ second stream. Weights in the kernels' own layouts (qwengine/src/kernels/linear/
     gr_norm_down(X, norm, inject, codes, scales, Xn, inj, r)   the read side of a hyper-connection: norm of the streams + inject weights + down projection
 
 The kernels launch as programmatic dependents of the stream's previous kernel and read their activations after it completed (ordinary launches on RTX 40, which
-has no dependent launch). The shapes are a closed registry (registered()). The library holds the code of RTX 50 (sm_120a: the reference's kernels as they are) and of
-RTX 40 (sm_89: everything but the routed NVFP4 experts, lm_arch.h): available(device) and capabilities(device) say what a device runs."""
+has no dependent launch). The shapes are a closed registry (registered()). The library holds the code of RTX 50 (sm_120a: the reference's kernels as they are), of
+RTX Spark (sm_121a: the same code, in the CUDA 13 builds) and of RTX 40 (sm_89: everything but the routed NVFP4 experts, lm_arch.h): available(device) and
+capabilities(device) say what a device runs."""
 import ctypes
 import os
 from pathlib import Path
@@ -84,8 +85,8 @@ def available(device=None):
 
 def capabilities(device):
     """The groups of functions the library runs on a device, a mask of LINEAR (linear_fp8, linear_bf16, linear_fp8_store, draft_head), GR (gr_norm_down, gr_norm),
-    GDN (gdn_*), DFLASH (dflash_*), HEAD (sample, argmax, speculative_accept), MOE (moe_up, moe_down_combine: the routed NVFP4 experts, RTX 50 only), A8
-    (linear_fp8_a8) and ROUTE (moe_route); 0 when it holds no code for the device (RTX 50 and RTX 40 so far)."""
+    GDN (gdn_*), DFLASH (dflash_*), HEAD (sample, argmax, speculative_accept), MOE (moe_up, moe_down_combine: the routed NVFP4 experts, RTX 50 and RTX Spark only), A8
+    (linear_fp8_a8) and ROUTE (moe_route); 0 when it holds no code for the device (RTX 50, RTX Spark in the CUDA 13 builds, and RTX 40)."""
     device = torch.device("cuda" if device is None else device)
     if device.type != "cuda" or torch.version.hip is not None or not available():
         return 0

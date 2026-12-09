@@ -1,6 +1,6 @@
 // Copyright (c) 2026 DeepBeepMeep - Apache License 2.0 (see LICENSE.txt)
-// The GPU architectures of the LM decoding parts. The reference's kernels are written for RTX 50 (sm_120a) and that image holds them as they are; the library also
-// holds an image for RTX 40 (sm_89), which differs where sm_89 has no instruction for what the reference does:
+// The GPU architectures of the LM decoding parts. The reference's kernels are written for RTX 50 (sm_120a) and that image holds them as they are, as does the RTX Spark
+// image (sm_121a, built where the nvcc targets it); the library also holds an image for RTX 40 (sm_89), which differs where sm_89 has no instruction for what the reference does:
 //   - no dependent launches (griddepcontrol, sm_90): pdl_trigger() / pdl_wait() compile to nothing and the launches are ordinary ones (every read then follows the
 //     previous kernel, as in an eager pass of the reference);
 //   - no clusters of CTAs (sm_90): the read side of a hyper-connection runs the four CTAs of a cluster as four passes of one CTA, the same sums in the same order;
@@ -26,10 +26,14 @@
 
 namespace wgl {
 
-// The image a device of this compute capability runs: 120, 89, or 0 (none). Machine code runs on its own architecture; a test library of PTX (WGL_PTX) is compiled
+// The image a device of this compute capability runs: 121, 120, 89, or 0 (none). Machine code runs on its own architecture; a test library of PTX (WGL_PTX) is compiled
 // by the device when it loads it, from the newest architecture it can take. WGL_IMAGE_<arch>: the architectures the library was built for (wgpkernels.build).
+// 121 (RTX Spark / DGX Spark): the RTX 50 code compiled for sm_121a (sm_120a machine code does not load there).
 inline int image_of(int major, int minor) {
     const int capability = major * 10 + minor;
+#if defined(WGL_IMAGE_121) && !defined(WGL_PTX)
+    if (capability == 121) return 121;
+#endif
 #if defined(WGL_IMAGE_120)
 #if defined(WGL_PTX)
     if (capability >= 120) return 120;

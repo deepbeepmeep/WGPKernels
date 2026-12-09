@@ -91,6 +91,8 @@ def load_library(path=None):
     lib.wq8_rotate_groups.argtypes = [p, p, i, i, i64, i, i, p]
     if hasattr(lib, "wq8_gemm_segments"):  # CUDA builds
         lib.wq8_gemm_segments.argtypes = [p, p, p, p, p, p, p, i, i, i, i, i, i, i, i, p, p, p]
+    if hasattr(lib, "wq8_rms_modulate_quantize"):  # 1.7.0 and later
+        lib.wq8_rms_modulate_quantize.argtypes = [p, i64, i, i, f, p, p, i64, i64, i64, i64, i, i, p, p, p, p, p]
     for index in range(torch.cuda.device_count()):
         # ROCm: only the GPUs the library is built for (PyTorch has no kernels for others, e.g. a Ryzen integrated GPU beside the RDNA4 one)
         if torch.version.hip is None or torch.cuda.get_device_properties(index).gcnArchName.split(":")[0] in HIP_ARCHS:
@@ -169,6 +171,27 @@ def quantize(x, group=0, hilo=False, act=None, act_weight=None, eps=0.0):
     _check(_lib.wq8_quantize(x.data_ptr(), hi.data_ptr(), _ptr(lo), scale.data_ptr(), m, k, x.stride(0), _DTYPES[x.dtype], group, ACTS[act],
                              _ptr(act_weight), eps, _stream(x.device)))
     return hi, lo, scale
+
+
+def rms_modulate_supported(x):
+    """Whether rms_modulate_prepare takes these rows: the library has it, BF16 (M, K) with unit column stride, K a multiple of 256 from 1,024 to 16,384,
+    rows 16-byte aligned."""
+    return (_lib is not None and hasattr(_lib, "wq8_rms_modulate_quantize") and x.dtype == torch.bfloat16 and x.dim() == 2 and x.stride(1) == 1
+            and x.shape[1] % 256 == 0 and 1024 <= x.shape[1] <= 16384 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0)
+
+
+def rms_modulate_prepare(x, eps, scale, shift, span, group=0, path="block", first=0, want_rows=False):
+    """prepare() of y = the weightless RMSNorm (eps) of rows x times 1 + scale plus shift (FP32 (segments, K) views, segment (first + r) // span) rounded to
+    BF16 with the roundings of WanGP's Triton row kernel, made and quantized in one pass ('exact', 'block' or 'row' paths): (Prepared, y or None)."""
+    m, k = x.shape
+    mode = {"row": 0, "exact": 1, "block": 2}[path]
+    q = torch.empty((m, k), dtype=torch.int8, device=x.device)
+    lo = torch.empty_like(q) if path == "exact" else None
+    qscale = torch.empty((m, k // 128) if path == "block" else (m,), dtype=torch.float32, device=x.device)
+    y = torch.empty((m, k), dtype=x.dtype, device=x.device) if want_rows else None
+    _check(_lib.wq8_rms_modulate_quantize(x.data_ptr(), x.stride(0), m, k, eps, scale.data_ptr(), shift.data_ptr(), scale.stride(0), shift.stride(0), max(span, 1),
+                                          first, group, mode, q.data_ptr(), _ptr(lo), qscale.data_ptr(), _ptr(y), _stream(x.device)))
+    return Prepared(path, q, lo, qscale, x.dtype), y
 
 
 def transform_rows(x, group=0, act=None, act_weight=None, eps=0.0):
@@ -475,6 +498,20 @@ def _path_bucket(m):
 
 
 _paths = {}  # (M, N, K, group, act, precise, device) -> chosen path, as _plans
+
+
+def known_path(m, n, k, group=0, precise=False, device=None, groups=False, act=None):
+    """choose_path's path for rows of this shape when it is known without timing (decided by the shape, or chosen before and kept), else None."""
+    if m > DECIDE_MAX_ROWS and not precise:
+        return 'block'
+    shape = (m, n, k, group, act, precise, device.index, groups)
+    path = _paths.get(shape)
+    if path is None:
+        path = _cache().get(f"path{'+precise' if precise else ''}|{_path_bucket(m)}x{n}x{k}|g{group}{f'|{act}' if act else ''}{'|wgroups' if groups else ''}"
+                            f"|{_device_name(device.index)}")
+        if path is not None:
+            _paths[shape] = path
+    return path
 
 
 def choose_path(x, weight, scale, bias=None, group=0, precise=False, act=None, act_weight=None, eps=0.0):

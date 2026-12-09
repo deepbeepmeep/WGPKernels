@@ -1391,9 +1391,9 @@ int launch_gemm_wmma(const int8_t* a, const int8_t* a_lo, const float* sa, const
 #endif
 
 API int wq8_abi() { return 11; }
-// Optional features of this build (bit 0: per-(n, k-block) weight scales, GEMM variants 12-14), so that a newer Python layer can tell an
-// older library apart without an ABI change for current callers.
-API int wq8_features() { return 1; }
+// Optional features of this build (bit 0: per-(n, k-block) weight scales, GEMM variants 12-14; bit 1: wq8_rms_modulate_quantize), so that a newer
+// Python layer can tell an older library apart without an ABI change for current callers.
+API int wq8_features() { return 3; }
 
 template<class T, int GROUP, bool HILO, int ACT>
 int launch_quantize(const void* x, int8_t* hi, int8_t* lo, float* scale, int m, int k, int64_t ldx, const void* act_weight, float eps, cudaStream_t stream) {
@@ -2057,4 +2057,148 @@ API int wq8_l2_flush(int device, int64_t bytes, cudaStream_t stream) {
 API void wq8_l2_flush_release() {
     if (g_flush) (void)cudaFree(g_flush);
     g_flush = nullptr; g_flush_bytes = 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The weightless RMSNorm of rows times (1 + scale) plus shift, rounded to BF16 as WanGP's Triton row kernel gives it, then quantized as
+// wq8_quantize (per-row scale, with or without the 'lo' part) or wq8_quantize_blocks (per-128 scales) quantize those BF16 rows: one pass
+// instead of a modulation pass that writes the rows and a quantization pass that reads them, the same INT8 values and scales.
+// The norm follows the Triton kernel (shared/kernels/row_loop_triton.py _rms_norm_modulate as compiled for NVIDIA GPUs): one CTA of W warps
+// per row, thread t holding the 8 columns r * 256 W + 8 t of each of its REPS chunks; its sum of squares in the kernel's order (the first two
+// columns as fma(x0, x0, x1 * x1), then the even columns fused, the odd ones added after their product's rounding), butterflies within the
+// warps, then across them; IEEE division and square root; the modulation as one FMA of the normalized value by (scale + 1) and shift.
+// A warp's chunk of a rep is a 256-column chunk: the ConvRot rotation and the quantizers' block stores take it as they take theirs.
+// ---------------------------------------------------------------------------------------------------------------------
+DEVICE float round_bf16(float v) {
+#if WGP_AMD
+    return __bfloat162float(__float2bfloat16(v));
+#else
+    return __bfloat162float(__float2bfloat16_rn(v));
+#endif
+}
+
+enum { RMQ_ROW = 0, RMQ_EXACT = 1, RMQ_BLOCK = 2 };
+
+template<int GROUP, int MODE, int W, int REPS>
+__global__ void __launch_bounds__(32 * W) rms_modulate_quantize(const __nv_bfloat16* __restrict__ x, int64_t ldx, int k, float eps, const float* __restrict__ scale,
+                                                                 const float* __restrict__ shift, int64_t ss, int64_t sh, int64_t span, int64_t first,
+                                                                 int8_t* __restrict__ q, int8_t* __restrict__ lo, float* __restrict__ qscale, __nv_bfloat16* __restrict__ y) {
+    __shared__ float partial[W];
+    const int row = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const __nv_bfloat16* src = x + int64_t(row) * ldx;
+    float v[REPS][8];
+    #pragma unroll
+    for (int r = 0; r < REPS; ++r) load8(src + r * 256 * W + 8 * t, v[r], r * 256 * W + 8 * t < k);
+    float sum = __fmaf_rn(v[0][0], v[0][0], __fmul_rn(v[0][1], v[0][1]));
+    #pragma unroll
+    for (int r = 0; r < REPS; ++r)
+        #pragma unroll
+        for (int j = (r ? 0 : 2); j < 8; ++j) sum = (j & 1) ? __fadd_rn(sum, __fmul_rn(v[r][j], v[r][j])) : __fmaf_rn(v[r][j], v[r][j], sum);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) sum = __fadd_rn(sum, shfl_xor(sum, d));
+    if (!lane) partial[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+        float s = lane < W ? partial[lane] : 0.f;
+        #pragma unroll
+        for (int d = W / 2; d; d >>= 1) s = __fadd_rn(s, shfl_xor(s, d));
+        if (!lane) partial[0] = s;
+    }
+    __syncthreads();
+    const float inv_rms = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(__fdiv_rn(partial[0], float(k)), eps)));
+    __syncthreads();  // partial is used again below
+    const int64_t segment = (first + row) / span;
+    const float* srow = scale + segment * ss;
+    const float* hrow = shift + segment * sh;
+    float amax = 0.f;
+    #pragma unroll
+    for (int r = 0; r < REPS; ++r) {
+        const int col = r * 256 * W + 8 * t;
+        const bool valid = col < k;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            v[r][j] = valid ? round_bf16(__fmaf_rn(__fmul_rn(v[r][j], inv_rms), __fadd_rn(srow[col + j], 1.f), hrow[col + j])) : 0.f;
+        if (y && valid)
+            *reinterpret_cast<uint4*>(y + int64_t(row) * k + col) = make_uint4(Pack2<__nv_bfloat16>::make(v[r][0], v[r][1]), Pack2<__nv_bfloat16>::make(v[r][2], v[r][3]),
+                                                                               Pack2<__nv_bfloat16>::make(v[r][4], v[r][5]), Pack2<__nv_bfloat16>::make(v[r][6], v[r][7]));
+        rotate_chunk<GROUP>(v[r], lane);
+        if (MODE == RMQ_BLOCK) {
+            store_chunk_blocks<GROUP>(v[r], lane, row, col - 8 * lane, k, q, qscale);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(v[r][j]));
+        }
+    }
+    if (MODE == RMQ_BLOCK) return;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, shfl_xor(amax, d));
+    if (!lane) partial[warp] = amax;
+    __syncthreads();
+    amax = partial[0];
+    #pragma unroll
+    for (int w = 1; w < W; ++w) amax = fmaxf(amax, partial[w]);
+    const float norm = GROUP == 256 ? 1.f / 16 : GROUP == 64 ? 1.f / 8 : GROUP == 16 ? 1.f / 4 : 1.f;
+    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+    if (!t) qscale[row] = amax * norm / 127.f;
+    #pragma unroll
+    for (int r = 0; r < REPS; ++r) {
+        const int col = r * 256 * W + 8 * t;
+        if (col >= k) continue;
+        int hi8[8], lo8[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float u = v[r][j] * inv;
+            hi8[j] = __float2int_rn(u);
+            if (MODE == RMQ_EXACT) lo8[j] = __float2int_rn((u - float(hi8[j])) * 254.f);
+        }
+        *reinterpret_cast<uint2*>(q + int64_t(row) * k + col) = make_uint2(pack_s8x4(hi8[0], hi8[1], hi8[2], hi8[3]), pack_s8x4(hi8[4], hi8[5], hi8[6], hi8[7]));
+        if (MODE == RMQ_EXACT)
+            *reinterpret_cast<uint2*>(lo + int64_t(row) * k + col) = make_uint2(pack_s8x4(lo8[0], lo8[1], lo8[2], lo8[3]), pack_s8x4(lo8[4], lo8[5], lo8[6], lo8[7]));
+    }
+}
+
+template<int GROUP, int MODE>
+int launch_rms_modulate_quantize(const __nv_bfloat16* x, int64_t ldx, int m, int k, float eps, const float* scale, const float* shift, int64_t ss, int64_t sh,
+                                 int64_t span, int64_t first, int8_t* q, int8_t* lo, float* qscale, __nv_bfloat16* y, cudaStream_t stream) {
+    int block = 1024;
+    while (block < k) block *= 2;
+    // the warps of the Triton kernel's launch (row_loop_triton._norm_warps: 4 up to 8,192 columns, 8 beyond)
+    switch (block) {
+        case 1024: rms_modulate_quantize<GROUP, MODE, 4, 1><<<m, 128, 0, stream>>>(x, ldx, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y); break;
+        case 2048: rms_modulate_quantize<GROUP, MODE, 4, 2><<<m, 128, 0, stream>>>(x, ldx, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y); break;
+        case 4096: rms_modulate_quantize<GROUP, MODE, 4, 4><<<m, 128, 0, stream>>>(x, ldx, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y); break;
+        case 8192: rms_modulate_quantize<GROUP, MODE, 4, 8><<<m, 128, 0, stream>>>(x, ldx, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y); break;
+        default: rms_modulate_quantize<GROUP, MODE, 8, 8><<<m, 256, 0, stream>>>(x, ldx, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y); break;
+    }
+    return int(cudaGetLastError());
+}
+
+template<int MODE>
+int dispatch_rms_modulate_quantize(const __nv_bfloat16* x, int64_t ldx, int m, int k, float eps, const float* scale, const float* shift, int64_t ss, int64_t sh,
+                                   int64_t span, int64_t first, int group, int8_t* q, int8_t* lo, float* qscale, __nv_bfloat16* y, cudaStream_t stream) {
+    switch (group) {
+        case 0: return launch_rms_modulate_quantize<0, MODE>(x, ldx, m, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y, stream);
+        case 16: return launch_rms_modulate_quantize<16, MODE>(x, ldx, m, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y, stream);
+        case 64: return launch_rms_modulate_quantize<64, MODE>(x, ldx, m, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y, stream);
+        case 256: return launch_rms_modulate_quantize<256, MODE>(x, ldx, m, k, eps, scale, shift, ss, sh, span, first, q, lo, qscale, y, stream);
+    }
+    return -1;
+}
+
+// INT8 of the BF16 rows y = round(rms_norm(x, eps) * (1 + scale[s]) + shift[s]) (x BF16 (M, K) with row stride ldx, rows 16-byte aligned; scale / shift FP32
+// rows of segment s = (first + r) / span, strides ss / sh): mode 0 per-row scale (wq8_quantize without lo), 1 with lo (wq8_quantize's exact split), 2 per-128
+// scales (wq8_quantize_blocks), rotated by ConvRot groups of `group` columns (0: none). y (optional, (M, K) contiguous): the BF16 rows. K a multiple of 256 from
+// 1,024 to 16,384; M at most 2^31 - 1.
+API int wq8_rms_modulate_quantize(const void* x, int64_t ldx, int m, int k, float eps, const float* scale, const float* shift, int64_t ss, int64_t sh, int64_t span,
+                                  int64_t first, int group, int mode, int8_t* q, int8_t* lo, float* qscale, void* y, cudaStream_t stream) {
+    if (!m) return 0;
+    if (k % 256 || k < 1024 || k > 16384 || ldx % 8 || span <= 0 || (mode == RMQ_EXACT) != (lo != nullptr)) return -1;
+    auto src = static_cast<const __nv_bfloat16*>(x);
+    auto rows = static_cast<__nv_bfloat16*>(y);
+    switch (mode) {
+        case RMQ_ROW: return dispatch_rms_modulate_quantize<RMQ_ROW>(src, ldx, m, k, eps, scale, shift, ss, sh, span, first, group, q, lo, qscale, rows, stream);
+        case RMQ_EXACT: return dispatch_rms_modulate_quantize<RMQ_EXACT>(src, ldx, m, k, eps, scale, shift, ss, sh, span, first, group, q, lo, qscale, rows, stream);
+        case RMQ_BLOCK: return dispatch_rms_modulate_quantize<RMQ_BLOCK>(src, ldx, m, k, eps, scale, shift, ss, sh, span, first, group, q, lo, qscale, rows, stream);
+    }
+    return -1;
 }

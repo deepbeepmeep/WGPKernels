@@ -52,7 +52,8 @@ reach 7-13%.
 - NVIDIA GPU with compute capability 7.5 or newer for the INT8 and FP8 kernels (RTX 20XX, Quadro RTX, T4, then RTX 30XX, 40XX, 50XX, A100,
   H100, B200 and later; GTX 16XX, without tensor cores, is untested), 8.0 or newer for the activation / convolution kernels, Windows or Linux
   x86_64.
-- LM decoding kernels: `lmparts` on RTX 50XX and RTX 40XX (its routed NVFP4 experts on RTX 50XX only), `fp8rows` on RTX 50XX,
+- LM decoding kernels: `lmparts` on RTX 50XX, RTX 40XX and, in the CUDA 13 builds, RTX Spark (compute capability 12.1); its routed NVFP4 experts
+  on RTX 50XX and RTX Spark only. `fp8rows` on RTX 50XX and RTX Spark,
   `moe` from compute capability 8.9 (RTX 40XX, RTX 50XX).
 - PyTorch with CUDA, Python 3.10 or newer.
 - Driver: R570 or newer for the CUDA 12.8 builds (`+cu128`), R580 or newer for the CUDA 13 builds (`+cu130`).
@@ -74,17 +75,17 @@ Pick the wheel matching your platform and CUDA stack. A wheel serves every Pytho
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-win_amd64.whl
-# Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1)
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-win_amd64.whl
+# Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1): the 1.6.0 build (no nvfp4 library)
 pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu130-py3-none-linux_x86_64.whl
-# Linux, PyTorch with CUDA 12.8
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-linux_x86_64.whl
+# Linux, PyTorch with CUDA 12.8: the 1.6.0 build (no nvfp4 library)
 pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Brocm100-py3-none-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 ## Usage
@@ -209,9 +210,10 @@ and notice in `wgpkernels/lmparts/qwengine`), compiled behind a C interface of t
 - `linear_fp8_a8`: the FP8 projections on E4M3 activations (FP8 x FP8 tensor cores), for passes of many rows; never chosen by
   `linear_fp8` (1 to 4 % of error per projection).
 
-One library holds an image for RTX 50XX (compute capability 12.0) and one for RTX 40XX (8.9). `capabilities(device)` returns what a
-device runs, a mask of `LINEAR`, `GR`, `GDN`, `DFLASH`, `HEAD`, `MOE`, `A8` and `ROUTE`: all of them on RTX 50XX; all but `MOE` (the
-routed NVFP4 experts need FP4 tensor cores) on RTX 40XX; 0 on every other GPU. On RTX 40XX the launches are ordinary ones (dependent
+One library holds an image for RTX 50XX (compute capability 12.0), one for RTX 40XX (8.9) and, in the CUDA 13 builds, one for RTX Spark
+(12.1: the RTX 50XX code built for that architecture; CUDA 12.8 cannot target it). `capabilities(device)` returns what a device runs, a mask
+of `LINEAR`, `GR`, `GDN`, `DFLASH`, `HEAD`, `MOE`, `A8` and `ROUTE`: all of them on RTX 50XX and RTX Spark; all but `MOE` (the routed NVFP4
+experts need FP4 tensor cores) on RTX 40XX; 0 on every other GPU. On RTX 40XX the launches are ordinary ones (dependent
 launches need compute capability 9.0) and the FP8 x FP8 products of `linear_fp8_a8` are summed by blocks of 32 from zero, then in FP32
 (the accumulator of the FP8 tensor cores keeps 22 bits there). The RTX 40XX code was validated as its PTX compiled for an RTX 50XX,
 where its results equal those of the RTX 50XX image bit for bit (`linear_fp8_a8` aside, whose sums are ordered differently); it has not
@@ -261,6 +263,31 @@ from wgpkernels import moe
 
 if moe.supported(2048, 512, 8):
     y = moe.nvfp4_moe(x, ids, probabilities, pointers, 512)   # x float32 [tokens, 2048], ids / probabilities [tokens, 8] -> float32 [tokens, 2048]
+```
+
+## NVFP4 linears and experts (`wgpkernels.nvfp4`)
+
+The NVFP4 operators of LightX2V's `lightx2v_kernel` 0.0.4 as WanGP built and uses them (Apache License 2.0, notices in `wgpkernels/nvfp4/lightx2v`),
+behind the C interface of the other libraries, with the same kernels and launches, hence the same results bit for bit:
+- `scaled_nvfp4_quant(x, global_scale)` and `scaled_nvfp4_quant_v2(x, input_scale, hi_first, inverse_scale)`: E2M1 codes and E4M3 block scales of 16
+  values in the tiled layout of the block-scaled GEMM (the second version writes either nibble order and its scale padding);
+- `nvfp4_mm(out, a, b, scales_a, scales_b, alpha, bias=None)` and `cutlass_scaled_nvfp4_mm(...)`: cuBLASLt's block-scaled FP4 matmul, its plan prepared
+  once per problem, FP16 or BF16 output. It calls the cuBLASLt library PyTorch has loaded;
+- `routed_prefill(...)` / `inkling2_prefill(...)` / `quantize_rows(...)`: routed NVFP4 / MXFP8 experts of prompt passes on block-scaled tensor cores;
+  `nvfp4_relu2_decode(...)`: the single-token squared-ReLU experts of Nemotron Image.
+
+Two producers make NVFP4 activations in one pass with the bits of the passes they replace: `swiglu_quantize(h, input_scale, ...)`, from rows
+`[gate | value]` (the activation rounded as WanGP's SwiGLU rounds it, then quantized as `scaled_nvfp4_quant_v2`), and `rms_modulate_quantize(x, eps,
+scale, shift, span, input_scale, ...)`, from the weightless RMSNorm of rows times `1 + scale` plus `shift` (rounded as WanGP's Triton norm rounds it).
+`wgpkernels.int8.rms_modulate_prepare(...)` is the INT8 counterpart (the `exact`, `block` and `row` paths). The quantizer can also form the GEMM's
+alpha times the input scale in the same launch. Compute capability 12.0 / 12.1 (RTX 50XX, RTX Spark) with the CUDA 13 builds; CUDA only.
+
+```python
+from wgpkernels import nvfp4
+
+if nvfp4.supported(x.device):
+    q, scales = nvfp4.scaled_nvfp4_quant_v2(x, input_scale, hi_first=True, inverse_scale=True)
+    y = nvfp4.nvfp4_mm(torch.empty(x.shape[0], n, dtype=torch.bfloat16, device=x.device), q, weight_codes, scales, weight_scales, alpha)
 ```
 
 ## Building from source
@@ -328,6 +355,7 @@ python -m wgpkernels.build --library experts     # SM80+ targets for the routed 
 python -m wgpkernels.build --library lmparts --work <folder>  # LM decoding parts: RTX 50 (sm_120a) and RTX 40 (sm_89) images; objects kept in <folder>
 python -m wgpkernels.build --library fp8rows     # row-scaled FP8 linears (SM120+)
 python -m wgpkernels.build --library moe         # NVFP4 routed experts (SM89+)
+python -m wgpkernels.build --library nvfp4       # NVFP4 linears and experts (sm_120a, sm_121a: CUDA 13)
 python -m wgpkernels.build --arch 120 --verbose  # one architecture, with register and spill report
 python -m wgpkernels.build --hip <ROCm SDK root> # AMD gfx1200 and gfx1201 with ROCm 10's hipcc
 pip install -e .                                 # editable install using the library built in place
@@ -348,3 +376,5 @@ Third-party kernels, each under the Apache License 2.0 with its own notices:
   lists the projects qwengine derives from and the modifications made for WGPKernels; every modified file carries a notice line).
   `wgpkernels/fp8rows` and `wgpkernels/moe` are written for WGPKernels after qwengine's kernels, as their headers say.
 - `wgpkernels/attn/sparge`: SpargeAttn / SageAttention 2, with its `LICENSE`.
+- `wgpkernels/nvfp4/lightx2v`: NVFP4 quantizers, GEMM and routed experts of [LightX2V](https://github.com/ModelTC/LightX2V)'s `lightx2v_kernel` (some
+  adapted from SGLang / TensorRT-LLM, the experts' MMA wrappers from Strata under the MIT License, as their headers say), with its `LICENSE`.
