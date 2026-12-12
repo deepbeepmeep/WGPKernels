@@ -19,6 +19,9 @@ Activations are quantized in row chunks bounded by SCRATCH_BYTES, so no full-siz
 Group-quantized weights (one FP32 scale per output channel and 128-element block of K, scale (N, ceil(K / 128))) run the 'block' and
 'exact' paths: each block's exact INT32 sums are promoted with their weight scales into FP32 accumulators.
 
+W4 weights (W4Weight: 4-bit indices into 16 levels with an E4M3 scale per output channel and 16 inputs, decoded to exact INT8 values
+inside the GEMM, so they read half the bytes and need no INT8 copy) run the 'block' and 'exact' paths, with the per-channel FP32 scales.
+
 Fusions (every path): an input operation applied in FP32 where the activation is quantized or rotated, never stored ('rms_norm': RMSNorm
 with an optional weight; 'swiglu': silu(gate) * value of rows [gate | value]; 'gelu': GELU, tanh approximation), and a residual epilogue
 Y = R + scale * (X @ W.T + bias)
@@ -51,6 +54,7 @@ _COUNTERS = 1024  # split tiles never exceed the SM count (GEMM) or twice of it 
 HIP_ARCHS = ("gfx1200", "gfx1201")  # the AMD targets of the HIP library (RDNA4)
 _lib = None
 _weight_groups = False  # the library takes per-(n, k-block) weight scales (wq8_features bit 0)
+_w4 = False  # the library takes W4 weights (wq8_features bit 2)
 _DTYPES = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
 _sms = {}
 _counters = {}  # device index -> the split-K counters its streams share
@@ -67,13 +71,47 @@ def weight_groups_supported():
     return _weight_groups
 
 
+def w4_supported():
+    """Whether the loaded library takes W4 weights (W4Weight)."""
+    return _w4
+
+
+@functools.cache
+def _integer_levels(device):
+    return torch.arange(-8, 8, dtype=torch.float32, device=device)
+
+
+class W4Weight:
+    """4-bit weights: packed (N, K / 2) INT8 indices, the even input in the low nibble; codes (N, K / 16) E4M3 scale codes (any 1-byte
+    dtype); codebook 16 FP32 levels, or None for the levels index - 8. Weight value: rint(codebook[index] * scale[n, k // 16]) clamped to
+    [-127, 127], an exact INT8 value multiplied by the per-channel FP32 scales passed beside it as for INT8 weights. K a multiple of 64.
+    Rows can be sliced (rows())."""
+    __slots__ = ("packed", "codes", "codebook")
+
+    def __init__(self, packed, codes, codebook=None):
+        self.packed, self.codes = packed, codes.view(torch.uint8)
+        self.codebook = _integer_levels(packed.device) if codebook is None else codebook.to(torch.float32)
+
+    @property
+    def shape(self):
+        return torch.Size((self.packed.shape[0], self.packed.shape[1] * 2))
+
+    @property
+    def device(self):
+        return self.packed.device
+
+    def rows(self, start, stop):
+        return W4Weight(self.packed[start:stop], self.codes[start:stop], self.codebook)
+
+
 def load_library(path=None):
-    global _lib, _weight_groups
+    global _lib, _weight_groups, _w4
     lib = ctypes.CDLL(str(Path(path or default_library_path()).resolve()))
     if lib.wq8_abi() != 11:
         raise RuntimeError("INT8 GEMM library ABI mismatch; rebuild it")
     features = getattr(lib, "wq8_features", None)
     _weight_groups = bool(features and features() & 1)
+    _w4 = bool(features and features() & 4)
     p, i, i64, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_float
     lib.wq8_quantize.argtypes = [p, p, p, p, i, i, i64, i, i, i, p, f, p]
     lib.wq8_quantize_blocks.argtypes = [p, p, p, i, i, i64, i, i, i, p, f, p, p]
@@ -89,6 +127,8 @@ def load_library(path=None):
     lib.wq8_small_workspace.restype = None
     lib.wq8_gemv_lines.argtypes = [p, i64, p, p, p, p, p, p, i, i, i, i, p]
     lib.wq8_rotate_groups.argtypes = [p, p, i, i, i64, i, i, p]
+    if hasattr(lib, "wq8_gemm_w4"):  # 1.8.0 and later, CUDA builds
+        lib.wq8_gemm_w4.argtypes = [p, p, p, p, p, p, p, p, p, p, p, i, i, i, i, i, i, i, p, p, p]
     if hasattr(lib, "wq8_gemm_segments"):  # CUDA builds
         lib.wq8_gemm_segments.argtypes = [p, p, p, p, p, p, p, i, i, i, i, i, i, i, i, p, p, p]
     if hasattr(lib, "wq8_rms_modulate_quantize"):  # 1.7.0 and later
@@ -206,7 +246,9 @@ def transform_rows(x, group=0, act=None, act_weight=None, eps=0.0):
 # Tile configurations (variant, stream-K split) timed per shape bucket and GPU; the first is the untuned default.
 _CANDIDATES = {'row': ((0, 1), (0, 0), (2, 0), (2, 1), (6, 0), (6, 1)), 'exact': ((1, 0), (1, 1), (7, 0), (7, 1)), 'block': ((10, 1), (10, 0), (11, 0), (11, 1)),
                # per-(n, k-block) weight scales
-               'exact+g': ((14, 1), (14, 0)), 'block+g': ((12, 1), (12, 0), (13, 0), (13, 1))}
+               'exact+g': ((14, 1), (14, 0)), 'block+g': ((12, 1), (12, 0), (13, 0), (13, 1)),
+               # W4 weights
+               'exact+w4': ((7, 0), (7, 1)), 'block+w4': ((10, 1), (10, 0), (11, 0), (11, 1))}
 _MODES = {0: 'row', 2: 'row', 6: 'row', 1: 'exact', 7: 'exact', 10: 'block', 11: 'block', 12: 'block+g', 13: 'block+g', 14: 'exact+g'}
 _TUNING_VERSION = 12
 _TUNING_PATH = Path.home() / ".triton" / "autotune" / "wgpkernels_int8.json"
@@ -282,7 +324,7 @@ def _tuned_config(a, a_lo, sa, b, sb, bias, y, mode):
     if config is not None:
         return tuple(config), True
     if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
-        if mode in ('block', 'block+g', 'exact+g'):
+        if mode in ('block', 'block+g', 'exact+g', 'block+w4', 'exact+w4'):
             return _CANDIDATES[mode][0], False
         return (_lib.wq8_gemm_select(m, n, k, mode == 'exact', _sm_count(b.device)), 1), False
     log = wgpkernels.verbose_level >= 2 and not _path_tuning.get()
@@ -345,6 +387,10 @@ def gemm(a, a_lo, sa, b, sb, bias, out_dtype, split=None, variant=None, out=None
             if mode == 'row':
                 raise ValueError("Weights with per-(n, k-block) scales run the 'block' or 'exact' path")
             mode += '+g'
+        elif isinstance(b, W4Weight):
+            if mode == 'row':
+                raise ValueError("W4 weights run the 'block' or 'exact' path")
+            mode += '+w4'
         variant, split, slot_bytes, counter_bytes = _plan(a, a_lo, sa, b, sb, bias, y, mode, residual is not None)
     else:
         split = 1 if split is None else split
@@ -353,6 +399,11 @@ def gemm(a, a_lo, sa, b, sb, bias, out_dtype, split=None, variant=None, out=None
     slots = torch.empty(slot_bytes, dtype=torch.uint8, device=a.device) if slot_bytes else None
     stream = _stream(a.device)
     counters = _zeroed_counters(a.device, counter_bytes, stream).data_ptr() if counter_bytes else None
+    if isinstance(b, W4Weight):
+        _check(_lib.wq8_gemm_w4(a.data_ptr(), _ptr(a_lo), sa.data_ptr(), b.packed.data_ptr(), b.codes.data_ptr(), b.codebook.data_ptr(), sb.data_ptr(),
+                                _ptr(bias), _ptr(residual), _ptr(residual_scale), y.data_ptr(), m, n, k, _DTYPES[out_dtype], variant, sms, split,
+                                _ptr(slots), counters, stream))
+        return y
     _check(_lib.wq8_gemm(a.data_ptr(), _ptr(a_lo), sa.data_ptr(), b.data_ptr(), sb.data_ptr(), _ptr(bias), _ptr(residual), _ptr(residual_scale),
                          y.data_ptr(), m, n, k, _DTYPES[out_dtype], variant, sms, split, _ptr(slots), counters, stream))
     return y
@@ -420,8 +471,8 @@ def prepare(x, group=0, path="block", act=None, act_weight=None, eps=0.0):
 
 def linear_prepared(prepared, weight, scale, bias=None, residual=None, residual_scale=None, out=None):
     """Y = prepared @ (weight * scale).T + bias (or residual + residual_scale * (...)), weight an INT8 (N, K) matrix or row range."""
-    if prepared.path in ("lines", "small") and scale.dim() == 2:
-        raise ValueError("Weights with per-(n, k-block) scales run the 'block' or 'exact' path")
+    if prepared.path in ("lines", "small") and (scale.dim() == 2 or isinstance(weight, W4Weight)):
+        raise ValueError("Weights with per-(n, k-block) scales and W4 weights run the 'block' or 'exact' path")
     if prepared.path == "lines":
         return gemv_lines(prepared.x, weight, scale, bias, residual, residual_scale, out)
     if prepared.path == "small":
@@ -440,6 +491,8 @@ def linear_prepared_segments(prepared, weights, scales, biases, outputs):
     preparations): weights INT8 (rows, K), each with its rows contiguous; scales FP32 (rows,); biases in the output dtype or None;
     outputs (M, rows) contiguous in the prepared dtype, rows a multiple of 8. The input is read once for all of them. Each value is the
     one linear_prepared gives with the launch configuration of N = count * rows."""
+    if any(isinstance(weight, W4Weight) for weight in weights):
+        raise ValueError("W4 weights have no segmented GEMM")
     a, count, rows = prepared.x, len(weights), weights[0].shape[0]
     m, k = a.shape
     n = count * rows
@@ -480,7 +533,8 @@ def _run(path, x, weight, scale, bias, group, act=None, act_weight=None, eps=0.0
 
 
 def _precise_paths(m, k, groups=False):
-    """Full-precision candidates; weights with per-(n, k-block) scales have only 'exact' (the few-token paths take channel scales)."""
+    """Full-precision candidates; weights with per-(n, k-block) scales and W4 weights (groups=True) have only 'exact' (the few-token paths
+    take INT8 weights with channel scales)."""
     return [path for path, ok in (('lines', m <= LINE_MAX_ROWS and k % 4 == 0 and not groups), ('small', m <= SMALL_MAX_ROWS and k % 64 == 0 and not groups),
                                   ('exact', True)) if ok]
 
@@ -500,15 +554,15 @@ def _path_bucket(m):
 _paths = {}  # (M, N, K, group, act, precise, device) -> chosen path, as _plans
 
 
-def known_path(m, n, k, group=0, precise=False, device=None, groups=False, act=None):
+def known_path(m, n, k, group=0, precise=False, device=None, groups=False, act=None, w4=False):
     """choose_path's path for rows of this shape when it is known without timing (decided by the shape, or chosen before and kept), else None."""
     if m > DECIDE_MAX_ROWS and not precise:
         return 'block'
-    shape = (m, n, k, group, act, precise, device.index, groups)
+    shape = (m, n, k, group, act, precise, device.index, groups, w4)
     path = _paths.get(shape)
     if path is None:
         path = _cache().get(f"path{'+precise' if precise else ''}|{_path_bucket(m)}x{n}x{k}|g{group}{f'|{act}' if act else ''}{'|wgroups' if groups else ''}"
-                            f"|{_device_name(device.index)}")
+                            f"{'|w4' if w4 else ''}|{_device_name(device.index)}")
         if path is not None:
             _paths[shape] = path
     return path
@@ -520,20 +574,20 @@ def choose_path(x, weight, scale, bias=None, group=0, precise=False, act=None, a
     (m, k), n = (x.shape[0], weight.shape[1]), weight.shape[0]
     if m > DECIDE_MAX_ROWS and not precise:
         return 'block'  # two INT8 passes never come close to one at this size
-    groups = _weight_scale_groups(scale)
-    shape = (m, n, k, group, act, precise, x.device.index, groups)
+    groups, w4 = _weight_scale_groups(scale), isinstance(weight, W4Weight)
+    shape = (m, n, k, group, act, precise, x.device.index, groups, w4)
     path = _paths.get(shape)
     if path is not None:
         return path
     key = (f"path{'+precise' if precise else ''}|{_path_bucket(m)}x{n}x{k}|g{group}{f'|{act}' if act else ''}{'|wgroups' if groups else ''}"
-           f"|{_device_name(x.device.index)}")
+           f"{'|w4' if w4 else ''}|{_device_name(x.device.index)}")
     path = _cache().get(key)
     if path is not None:
         _paths[shape] = path
         return path
     if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
-        return _static_path(m, k, precise, groups)
-    candidates = _precise_paths(m, k, groups) + ([] if precise else ['block'])
+        return _static_path(m, k, precise, groups or w4)
+    candidates = _precise_paths(m, k, groups or w4) + ([] if precise else ['block'])
     log = wgpkernels.verbose_level >= 2
     if log:
         label = f"INT8 path {m}x{n}x{k}{f' ConvRot {group}' if group else ''}{f' {act}' if act else ''}{' (precise)' if precise else ''}"

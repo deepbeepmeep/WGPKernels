@@ -29,6 +29,14 @@ Group-quantized INT8 checkpoints, with one FP32 scale per output channel and 128
 example Hunyuan's group-128 INT8 DiT), run the `exact` and `block` paths: each block's exact INT32 sums are scaled by their weight scale
 (and activation block scale) into FP32 accumulators. `linear()` takes such scales directly; the few-token paths need per-channel scales.
 
+4-bit weights (W4A8) are passed as `W4Weight(packed, codes, codebook)`: `packed` (N, K / 2) holds 4-bit indices into 16 levels (the even input in the
+low nibble), `codes` (N, K / 16) one E4M3 scale code per output channel and 16 inputs, `codebook` the 16 FP32 levels (`None`: the integers -8 to 7).
+Each weight is the INT8 value `rint(codebook[index] * scale)` clamped to [-127, 127], multiplied by the per-channel FP32 `scales` as INT8 weights
+are. The GEMM reads the 4-bit tiles (half the bytes of an INT8 checkpoint, no INT8 copy) and decodes them into INT8 tiles in shared memory, one tile
+ahead, between the tensor-core products of the current tile: its results are those of the INT8 GEMM on the decoded weights, bit for bit, in about
+1.2 to 1.3 times its time on an RTX 50XX. W4 weights run the `block` and `exact` paths (K a multiple of 64; no few-token path, segmented GEMM or row offsets);
+`W4Weight.rows(start, stop)` gives a range of output channels, and `w4_supported()` tells whether the loaded library takes them.
+
 WanGP passes its `--verbose` level to WGPKernels at startup. At level 2 or higher, each new autotuning search
 prints a start message and its selected configuration. Levels 0 and 1 tune silently. In standalone Python,
 set `wgpkernels.verbose_level = 2` after `import wgpkernels` to enable these messages. The default is 1.
@@ -65,8 +73,8 @@ MMAs.
 Validation was performed on an RTX 5090; on other GPUs, run `selftest()` (WanGP does it before selecting the INT8 kernels).
 
 **AMD (experimental)**: a HIP build for RDNA4 (`gfx1200`, `gfx1201`) on Windows and Linux with PyTorch 2.13.0 / ROCm 10.0. The INT8 GEMM
-uses rocWMMA (row, `exact` and `block` modes as whole tiles, without the split-K schedule); the few-token paths use GEMV with FP32
-accumulation; the FP8 GEMM uses rocWMMA's gfx12 FP8 WMMA. Both wheels pass installation and library-loading checks. AMD kernel execution,
+uses rocWMMA (row, `exact` and `block` modes as whole tiles, without the split-K schedule; W4 weights decoded as the tiles are stored); the few-token
+paths use GEMV with FP32 accumulation; the FP8 GEMM uses rocWMMA's gfx12 FP8 WMMA. Both wheels pass installation and library-loading checks. AMD kernel execution,
 numerical precision, speed, memory usage and graph replay remain unvalidated, so `selftest()` decides whether the kernels can be used.
 
 ## Installation
@@ -75,17 +83,17 @@ Pick the wheel matching your platform and CUDA stack. A wheel serves every Pytho
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-win_amd64.whl
-# Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1): the 1.6.0 build (no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-win_amd64.whl
+# Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1; no nvfp4 library)
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Bcu130-py3-none-linux_x86_64.whl
-# Linux, PyTorch with CUDA 12.8: the 1.6.0 build (no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.6.0/wgpkernels-1.6.0%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-linux_x86_64.whl
+# Linux, PyTorch with CUDA 12.8 (no nvfp4 library)
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.7.0/wgpkernels-1.7.0%2Brocm100-py3-none-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 ## Usage
@@ -109,6 +117,9 @@ y = wq.linear(x, weight, scale, group=256)            # ConvRot checkpoint (rota
 
 prepared = wq.prepare(x, path=wq.choose_path(x, weight, scale))   # one quantization for several projections
 q = wq.linear_prepared(prepared, weight, scale)
+
+w4 = wq.W4Weight(packed, codes, codebook)             # 4-bit weights: packed int8 (N, K / 2), codes (N, K / 16), 16 FP32 levels
+y = wq.linear(x, w4, scale, group=256)                # 'block' or 'exact' path
 ```
 
 Activations are 2-D BF16 or FP16 tensors with contiguous rows aligned on 16 bytes; K must be a multiple of 16. Calls are compatible with

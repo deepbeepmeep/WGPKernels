@@ -141,6 +141,23 @@ DEVICE void mma_s8(int* c, const uint32_t* a, const uint32_t* b) {
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
+
+DEVICE uint32_t prmt(uint32_t a, uint32_t b, uint32_t select) {
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(select));
+    return d;
+}
+
+// Eight W4 weights (the index nibbles of a word, the first weight lowest) as eight INT8 bytes (first: weights 0-3), from the 16 INT8 levels of
+// their group (levels.x holds levels 0-3): byte permutes pick levels 0-7 and 8-15 by the low three index bits, and the sign-replicating
+// form of prmt turns each index's top bit into a byte mask (selectors 0xD9C8 / 0xFBEA: the sign bits of bytes 0 / 2 and 1 / 3 of the
+// word shifted by 4 and of the word).
+DEVICE void w4_decode8(uint32_t nibbles, uint4 levels, uint32_t& first, uint32_t& second) {
+    const uint32_t select = nibbles & 0x77777777u, select_high = select >> 16, shifted = nibbles << 4;
+    const uint32_t mask0 = prmt(shifted, nibbles, 0xD9C8u), mask1 = prmt(shifted, nibbles, 0xFBEAu);
+    first = (prmt(levels.z, levels.w, select) & mask0) | (prmt(levels.x, levels.y, select) & ~mask0);
+    second = (prmt(levels.z, levels.w, select_high) & mask1) | (prmt(levels.x, levels.y, select_high) & ~mask1);
+}
 #endif
 
 // Block sums start at BLOCK_BIAS, the bits of 1.5 * 2^23: the exact INT32 additions of the MMAs (|block sum| <= 128 * 128 * 128 < 2^22)
@@ -289,6 +306,20 @@ static thread_local RowOffset launch_offset = {nullptr, 0, 0, 0, 0, 0, 0};
 // contiguous: several linears of one input in one launch. rows 0: the GEMM's own b, sb, bias and y.
 struct Segments { int rows; const int8_t* b[4]; const float* sb[4]; const void* bias[4]; void* y[4]; };
 static thread_local Segments launch_segments = {};
+
+// W4 weights (the GEMM, set by wq8_gemm_w4): b holds 4-bit indices (N, K / 2), the even input in the low nibble, codes one E4M3 scale per
+// output channel and 16 inputs (N, K / 16), codebook 16 FP32 levels; weight = rint(codebook[index] * scale) clamped to [-127, 127], an INT8
+// value that the GEMM multiplies as it does the INT8 checkpoints' (with the per-channel scales sb).
+struct W4Ops { const uint8_t* codes; const float* codebook; };
+static thread_local W4Ops launch_w4 = {};
+
+// The INT8 value of a W4 level at E4M3 scale code `code`: rint(level * scale) clamped to [-127, 127], as the checkpoint format decodes it.
+DEVICE uint8_t w4_level(float level, int code) {
+    const int e = (code >> 3) & 15, mantissa = code & 7;
+    const float scale = ldexpf(e ? 1.f + mantissa * 0.125f : mantissa * 0.125f, e ? e - 7 : -6);
+    const float value = rintf(__fmul_rn(level, code & 0x80 ? -scale : scale));
+    return uint8_t(int8_t(fminf(fmaxf(value, -127.f), 127.f)));
+}
 
 // 1 / RMS of each row (RMSNorm rows longer than the register kernels hold): one CTA per row.
 template<class T, int ACT>
@@ -539,12 +570,16 @@ __global__ void __launch_bounds__(256) transform_rows(const T* __restrict__ x, T
 // (stream-K): each piece stores its exact INT32 partial sums in its own workspace slot and the last piece to arrive adds
 // the others and applies the epilogue. Integer sums make the result independent of arrival order; no CTA ever waits.
 // ---------------------------------------------------------------------------------------------------------------------
-template<int BM, int BN, int BK, int WM, int WN, int STAGES, bool HILO>
+template<int BM, int BN, int BK, int WM, int WN, int STAGES, bool HILO, bool W4 = false>
 struct GemmConfig {
     static constexpr int WARPS_M = BM / WM, WARPS_N = BN / WN, THREADS = 32 * WARPS_M * WARPS_N;
     static constexpr int MI = WM / 16, NI = WN / 8, CHUNKS = BK / 16, KSTEPS = BK / 32;
-    static constexpr int A_BYTES = BM * BK, B_BYTES = BN * BK, STAGE_BYTES = A_BYTES * (HILO ? 2 : 1) + B_BYTES;
-    static constexpr int SMEM = STAGES * STAGE_BYTES;
+    // W4: P_BYTES of packed indices (two 16-byte chunks per row), then 4 scale codes per row; P_PER chunk rows per thread
+    static constexpr int P_BYTES = BN * BK / 2, PROW_STEP = THREADS / (BK / 32), P_PER = W4 ? BN / PROW_STEP : 1;
+    static constexpr int A_BYTES = BM * BK, B_BYTES = W4 ? P_BYTES + BN * BK / 16 : BN * BK, STAGE_BYTES = A_BYTES * (HILO ? 2 : 1) + B_BYTES;
+    // W4: two decoded INT8 tiles after the stages (DEC_OFFSET), in the INT8 stage layout: the current k-tile's and the next one's, decoded
+    // during the current one; DEC_UNITS units of 16 weights per thread and tile
+    static constexpr int DEC_OFFSET = STAGES * STAGE_BYTES, SMEM = DEC_OFFSET + (W4 ? 2 * BN * BK : 0), DEC_UNITS = BN * 4 / THREADS;
     static constexpr int ROW_STEP = THREADS / CHUNKS, A_PER = BM / ROW_STEP, B_PER = BN / ROW_STEP;
     static constexpr int ACC = HILO ? 2 : 1;
 };
@@ -564,15 +599,19 @@ template<int CHUNKS> DEVICE int swizzle(int r, int c) {
     return r * (CHUNKS * 16) + ((c ^ (r & 7)) << 4);
 }
 
+// W4 stage rows (32 bytes of packed indices per row and 64-element k-tile): the chunks of rows 4-7 of every 8 swapped, so that the 8 rows of
+// a fragment read hit distinct banks.
+DEVICE int swizzle_w4(int r, int c) { return r * 32 + ((c ^ ((r >> 2) & 1)) << 4); }
+
 DEVICE int sk_cta_of(long long unit, const Schedule& s) { return int(((unit + 1) * s.sk_ctas - 1) / s.sk_units); }
 
 template<class T, int BM, int BN, int BK, int WM, int WN, int STAGES, bool HILO, int CTAS, bool BLOCKS, bool WGROUP = false,
-         bool SEG = false>
+         bool SEG = false, bool W4 = false>
 __global__ void __launch_bounds__(GemmConfig<BM, BN, BK, WM, WN, STAGES, HILO>::THREADS, CTAS)
 gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const float* __restrict__ sa,
         const int8_t* __restrict__ b, const float* __restrict__ sb, const T* __restrict__ bias, const T* residual, const T* __restrict__ rscale,
-        T* y, int m, int n, int k, Schedule sched, int* __restrict__ workspace, int* __restrict__ counters, RowOffset ro, Segments sg) {
-    using C = GemmConfig<BM, BN, BK, WM, WN, STAGES, HILO>;
+        T* y, int m, int n, int k, Schedule sched, int* __restrict__ workspace, int* __restrict__ counters, RowOffset ro, Segments sg, W4Ops w4) {
+    using C = GemmConfig<BM, BN, BK, WM, WN, STAGES, HILO, W4>;
     constexpr int MI = C::MI, NI = C::NI;
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_last;
@@ -581,6 +620,15 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
     const uint32_t base = smem_u32(smem);
     const int chunk = tid % C::CHUNKS, row0 = tid / C::CHUNKS;
     const int g = lane >> 2, t4 = lane & 3;
+    const int pchunk = tid % (BK / 32), prow0 = tid / (BK / 32);  // W4 stage copies
+    // W4: the INT8 value of every level at each of the 256 scale codes (16 bytes per code), built once per CTA (read after the mainloop's
+    // first barrier)
+    __shared__ __align__(16) uint8_t w4_lut[W4 ? 4096 : 16];
+    if constexpr (W4) {
+        static_assert(!SEG && !WGROUP && BK == 64 && BN <= C::THREADS && BN % C::PROW_STEP == 0 && STAGES >= 3 && C::DEC_UNITS % C::KSTEPS == 0,
+                      "W4 tiles");
+        for (int e = tid; e < 4096; e += C::THREADS) w4_lut[e] = w4_level(__ldg(w4.codebook + (e & 15)), e >> 4);
+    }
 
     int acc[C::ACC][MI][NI][4];
     // BLOCKS: sa holds one scale per row and 128-element K block. Each block's exact INT32 sums are scaled into FP32 accumulators.
@@ -677,17 +725,32 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
             cp_async16(dst, ok ? a_src[i] + k0 : a, ok);
             if (HILO) cp_async16(dst + C::A_BYTES, ok ? a_lo + (a_src[i] - a) + k0 : a_lo, ok);
         }
-        #pragma unroll
-        for (int i = 0; i < C::B_PER; ++i) {
-            const bool ok = b_ok[i] && k_ok;
-            cp_async16(sb_base + swizzle<C::CHUNKS>(row0 + i * C::ROW_STEP, chunk), ok ? b_src[i] + k0 : b, ok);
+        if constexpr (W4) {
+            #pragma unroll
+            for (int i = 0; i < C::P_PER; ++i) {
+                const int r = prow0 + i * C::PROW_STEP, row = work_n0 + r;
+                const bool ok = row < n && k0 < k;
+                cp_async16(sb_base + swizzle_w4(r, pchunk), ok ? b + int64_t(row) * (k >> 1) + (k0 >> 1) + pchunk * 16 : b, ok);
+            }
+            if (tid < BN) {
+                const int row = work_n0 + tid;
+                const bool ok = row < n && k0 < k;
+                cp_async4(sb_base + C::P_BYTES + tid * 4, ok ? w4.codes + int64_t(row) * (k >> 4) + (k0 >> 4) : w4.codes, ok);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < C::B_PER; ++i) {
+                const bool ok = b_ok[i] && k_ok;
+                cp_async16(sb_base + swizzle<C::CHUNKS>(row0 + i * C::ROW_STEP, chunk), ok ? b_src[i] + k0 : b, ok);
+            }
         }
         load_scales(kt);
     };
 #if WGP_SM75
     // Turing: the k-tile written at the end of tile kt (kt + STAGES - 1) is read from global memory into registers at the end of tile
     // kt - 1, so that its load latency is hidden by a whole tile of MMAs (synchronous copies would stall every warp at once).
-    uint4 staged_a[C::A_PER][HILO ? 2 : 1], staged_b[C::B_PER];
+    uint4 staged_a[C::A_PER][HILO ? 2 : 1], staged_b[W4 ? C::P_PER : C::B_PER];
+    uint32_t staged_codes = 0;
     auto fetch_stage = [&](int kt) {
         const int k0 = kt * BK;
         const bool k_ok = k0 + chunk * 16 < k;
@@ -697,9 +760,21 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
             staged_a[i][0] = ok ? __ldcg(reinterpret_cast<const uint4*>(a_src[i] + k0)) : make_uint4(0, 0, 0, 0);
             if (HILO) staged_a[i][HILO ? 1 : 0] = ok ? __ldcg(reinterpret_cast<const uint4*>(a_lo + (a_src[i] - a) + k0)) : make_uint4(0, 0, 0, 0);
         }
-        #pragma unroll
-        for (int i = 0; i < C::B_PER; ++i)
-            staged_b[i] = b_ok[i] && k_ok ? __ldcg(reinterpret_cast<const uint4*>(b_src[i] + k0)) : make_uint4(0, 0, 0, 0);
+        if constexpr (W4) {
+            #pragma unroll
+            for (int i = 0; i < C::P_PER; ++i) {
+                const int row = work_n0 + prow0 + i * C::PROW_STEP;
+                staged_b[i] = row < n && k0 < k ? __ldcg(reinterpret_cast<const uint4*>(b + int64_t(row) * (k >> 1) + (k0 >> 1) + pchunk * 16)) : make_uint4(0, 0, 0, 0);
+            }
+            if (tid < BN) {
+                const int row = work_n0 + tid;
+                staged_codes = row < n && k0 < k ? __ldca(reinterpret_cast<const unsigned int*>(w4.codes + int64_t(row) * (k >> 4) + (k0 >> 4))) : 0u;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < C::B_PER; ++i)
+                staged_b[i] = b_ok[i] && k_ok ? __ldcg(reinterpret_cast<const uint4*>(b_src[i] + k0)) : make_uint4(0, 0, 0, 0);
+        }
     };
     auto store_stage = [&](int slot) {
         const uint32_t sa_base = base + slot * C::STAGE_BYTES, sb_base = sa_base + C::A_BYTES * (HILO ? 2 : 1);
@@ -711,10 +786,18 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
                 asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(dst + h * C::A_BYTES), "r"(staged_a[i][h].x), "r"(staged_a[i][h].y),
                              "r"(staged_a[i][h].z), "r"(staged_a[i][h].w));
         }
-        #pragma unroll
-        for (int i = 0; i < C::B_PER; ++i)
-            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(sb_base + swizzle<C::CHUNKS>(row0 + i * C::ROW_STEP, chunk)),
-                         "r"(staged_b[i].x), "r"(staged_b[i].y), "r"(staged_b[i].z), "r"(staged_b[i].w));
+        if constexpr (W4) {
+            #pragma unroll
+            for (int i = 0; i < C::P_PER; ++i)
+                asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(sb_base + swizzle_w4(prow0 + i * C::PROW_STEP, pchunk)),
+                             "r"(staged_b[i].x), "r"(staged_b[i].y), "r"(staged_b[i].z), "r"(staged_b[i].w));
+            if (tid < BN) asm volatile("st.shared.u32 [%0], %1;\n" :: "r"(sb_base + C::P_BYTES + tid * 4), "r"(staged_codes));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < C::B_PER; ++i)
+                asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "r"(sb_base + swizzle<C::CHUNKS>(row0 + i * C::ROW_STEP, chunk)),
+                             "r"(staged_b[i].x), "r"(staged_b[i].y), "r"(staged_b[i].z), "r"(staged_b[i].w));
+        }
     };
 #endif
     auto prologue = [&](const Work& w) {
@@ -738,18 +821,47 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
         b_frag[ks] = swizzle<C::CHUNKS>(warp_n * WN + (lane & 7) + ((lane >> 4) << 3), ks * 2 + ((lane >> 3) & 1));
     }
     constexpr int ROWS16 = 16 * C::CHUNKS * 16;
-    auto load_frags = [&](int buf, int slot, int ks) {
-        const uint32_t sa_base = base + slot * C::STAGE_BYTES + a_frag[ks], sb_base = base + slot * C::STAGE_BYTES + C::A_BYTES * (HILO ? 2 : 1) + b_frag[ks];
+    auto load_frags = [&](int buf, int slot, int ks, int dec = 0) {
+        const uint32_t sa_base = base + slot * C::STAGE_BYTES + a_frag[ks];
         #pragma unroll
         for (int mi = 0; mi < MI; ++mi)
             #pragma unroll
             for (int h = 0; h < C::ACC; ++h) ldmatrix_x4(af[buf][h][mi], sa_base + h * C::A_BYTES + mi * ROWS16);
+        const uint32_t sb_base = (W4 ? base + C::DEC_OFFSET + dec * (BN * BK) : base + slot * C::STAGE_BYTES + C::A_BYTES * (HILO ? 2 : 1)) + b_frag[ks];
         #pragma unroll
         for (int ni = 0; ni < NI; ni += 2) {
             uint32_t t[4];
             ldmatrix_x4(t, sb_base + (ni / 2) * ROWS16);
             bf[buf][ni][0] = t[0]; bf[buf][ni][1] = t[1]; bf[buf][ni + 1][0] = t[2]; bf[buf][ni + 1][1] = t[3];
         }
+    };
+
+    // W4: units [first, first + COUNT) of each thread of the k-tile in stage `slot`, decoded into INT8 tile `dec`. A unit is 16 weights: one
+    // row (the thread's own, consecutive across threads: conflict-free stores), one group, one level row of the table.
+    auto decode_units = [&](int slot, int dec, int first, auto count) {
+        static_assert(C::THREADS % BN == 0, "W4 decode rows");
+        const uint8_t* const packed = smem + slot * C::STAGE_BYTES + C::A_BYTES * (HILO ? 2 : 1);
+        uint8_t* const decoded = smem + C::DEC_OFFSET + dec * (BN * BK);
+        const int r = tid % BN;
+        #pragma unroll
+        for (int i = 0; i < decltype(count)::value; ++i) {
+            const int group = tid / BN + (first + i) * (C::THREADS / BN);
+            const uint2 nibbles = *reinterpret_cast<const uint2*>(packed + swizzle_w4(r, group >> 1) + (group & 1) * 8);
+            const uint4 levels = *reinterpret_cast<const uint4*>(w4_lut + packed[C::P_BYTES + r * 4 + group] * 16);
+            uint4 out;
+            w4_decode8(nibbles.x, levels, out.x, out.y);
+            w4_decode8(nibbles.y, levels, out.z, out.w);
+            *reinterpret_cast<uint4*>(decoded + swizzle<C::CHUNKS>(r, group)) = out;
+        }
+    };
+
+    auto mmas = [&](int buf) {
+        #pragma unroll
+        for (int mi = 0; mi < MI; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < NI; ++ni)
+                #pragma unroll
+                for (int h = 0; h < C::ACC; ++h) mma_s8(acc[h][mi][ni], af[buf][h][mi], bf[buf][ni]);
     };
 
     // Accumulate the k-tiles of w, whose prologue was issued.
@@ -770,10 +882,15 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) accf[mi][ni][j] = 0.f;
         }
-        cp_async_wait<STAGES - 2>();
+        // W4: the first two k-tiles have landed; the first is decoded now, each next one during the k-tile before it
+        cp_async_wait<W4 ? STAGES - 3 : STAGES - 2>();
         __syncthreads();
+        if constexpr (W4) {
+            decode_units(0, 0, 0, std::integral_constant<int, C::DEC_UNITS>());
+            __syncthreads();
+        }
         load_frags(0, 0, 0);
-        int slot = 0;
+        int slot = 0, dec = 0;
         for (int kt = w.kb; kt < w.ke;) {
             // BLOCKS / WGROUP: the k-tiles of one scale block, then its fold, once and unpredicated (a fold inside the k-tile loop is issued,
             // predicated off, on every k-tile).
@@ -782,34 +899,36 @@ gemm_s8(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const flo
                 #pragma unroll
                 for (int ks = 0; ks < C::KSTEPS; ++ks) {
                     const int buf = ks & 1;
+                    if constexpr (W4) {
+                        // a share of the next k-tile, decoded between this k-step's MMAs (its raw tile landed before this k-tile)
+                        if (kt + 1 < w.ke) decode_units((slot + 1) % STAGES, dec ^ 1, ks * (C::DEC_UNITS / C::KSTEPS), std::integral_constant<int, C::DEC_UNITS / C::KSTEPS>());
+                        mmas(buf);
+                    }
                     if (ks == C::KSTEPS - 1) {
-                        // Tile kt + 1 must have landed and every warp must be done with tile kt - 1, whose slot is refilled.
-                        cp_async_wait<STAGES - 3>();
+                        // Tile kt + 1 must have landed (W4: kt + 2, decoded during tile kt + 1) and every warp must be done with tile kt - 1, whose
+                        // slot is refilled (W4: and with the decoded tile of kt, which takes kt + 2).
+                        cp_async_wait<W4 ? STAGES - 4 : STAGES - 3>();
                         __syncthreads();
                         const int next = kt + STAGES - 1;
 #if WGP_SM75
                         if (next < w.ke) {
                             store_stage((slot + STAGES - 1) % STAGES);
                             load_scales(next);
-                            if (STAGES == 2) __syncthreads();  // with two stages the tile just stored is the next one read
+                            if (STAGES == 2 || W4) __syncthreads();  // with two stages (W4: three) the tile just stored is read by the next k-tile
                             if (next + 1 < w.ke) fetch_stage(next + 1);
                         }
 #else
                         if (next < w.ke) load_stage((slot + STAGES - 1) % STAGES, next);
 #endif
                         cp_async_commit();
-                        if (kt + 1 < w.ke) load_frags(buf ^ 1, (slot + 1) % STAGES, 0);
+                        if (kt + 1 < w.ke) load_frags(buf ^ 1, (slot + 1) % STAGES, 0, dec ^ 1);
                     } else {
-                        load_frags(buf ^ 1, slot, ks + 1);
+                        load_frags(buf ^ 1, slot, ks + 1, dec);
                     }
-                    #pragma unroll
-                    for (int mi = 0; mi < MI; ++mi)
-                        #pragma unroll
-                        for (int ni = 0; ni < NI; ++ni)
-                            #pragma unroll
-                            for (int h = 0; h < C::ACC; ++h) mma_s8(acc[h][mi][ni], af[buf][h][mi], bf[buf][ni]);
+                    if constexpr (!W4) mmas(buf);
                 }
                 slot = (slot + 1) % STAGES;
+                dec ^= 1;
             }
             if (BLOCKS && !WGROUP) {
                 const float* scales = block_scales[((kt - 1) / KPB) % 3] + warp_m * WM + g;
@@ -1212,10 +1331,10 @@ template<int BM, bool HILO> struct WmmaLds {
     static constexpr int A = BM * WMMA_LD, B = WMMA_BN * WMMA_LD, STAGE = A * (HILO ? 2 : 1) + B, BYTES = 2 * STAGE;
 };
 
-template<class T, int BM, bool HILO, bool BLOCKS, bool WGROUP = false>
+template<class T, int BM, bool HILO, bool BLOCKS, bool WGROUP = false, bool W4 = false>
 __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a, const int8_t* __restrict__ a_lo, const float* __restrict__ sa,
                                                     const int8_t* __restrict__ b, const float* __restrict__ sb, const T* __restrict__ bias,
-                                                    const T* residual, const T* __restrict__ rscale, T* y, int m, int n, int k) {
+                                                    const T* residual, const T* __restrict__ rscale, T* y, int m, int n, int k, W4Ops w4 = {}) {
     using L = WmmaLds<BM, HILO>;
     constexpr int WM = BM / 2, WN = WMMA_BN / 4, FM = WM / 16, FN = WN / 16;  // 8 warps as 2 x 4
     constexpr int A_CHUNKS = BM * WMMA_BK / 16 / 256, B_CHUNKS = WMMA_BN * WMMA_BK / 16 / 256;  // 16-byte copies per thread
@@ -1230,6 +1349,12 @@ __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a
     // Element i of this lane's accumulator fragments is at (coords[i] / 16, coords[i] % 16) of its 16 x 16 block.
     int coords[WMMA_ELEMS];
     index_tile[tid] = tid;
+    // W4 (see wq8_gemm_w4): the INT8 value of every level at each of the 256 scale codes, 16 bytes per code
+    __shared__ __align__(16) uint8_t w4_lut[W4 ? 4096 : 16];
+    if constexpr (W4) {
+        static_assert(WMMA_BN * 2 == 256 && WMMA_BK == 64 && !WGROUP, "W4 tiles: two threads per row of 32 packed bytes");
+        for (int e = tid; e < 4096; e += 256) w4_lut[e] = w4_level(w4.codebook[e & 15], e >> 4);
+    }
     __syncthreads();
     {
         FragC f;
@@ -1240,6 +1365,7 @@ __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a
 
     // Copy c of a tile: row c / 4, 16-byte column c % 4; out-of-range rows and K are zero.
     int4 ra[A_CHUNKS], ra_lo[HILO ? A_CHUNKS : 1], rb[B_CHUNKS];
+    uint32_t rcodes = 0;  // W4: the scale codes of this thread's two groups
     auto fetch = [&](int kt) {
         const int k0 = kt * WMMA_BK;
         #pragma unroll
@@ -1249,10 +1375,18 @@ __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a
             ra[i] = ok ? *reinterpret_cast<const int4*>(a + int64_t(r) * k + col) : make_int4(0, 0, 0, 0);
             if constexpr (HILO) ra_lo[i] = ok ? *reinterpret_cast<const int4*>(a_lo + int64_t(r) * k + col) : make_int4(0, 0, 0, 0);
         }
-        #pragma unroll
-        for (int i = 0; i < B_CHUNKS; ++i) {
-            const int c = tid + i * 256, r = n0 + c / 4, col = k0 + (c % 4) * 16;
-            rb[i] = r < n && col < k ? *reinterpret_cast<const int4*>(b + int64_t(r) * k + col) : make_int4(0, 0, 0, 0);
+        if constexpr (W4) {
+            // 16 packed bytes (32 weights: two groups) of row tid / 2 and their two scale codes
+            const int r = n0 + tid / 2;
+            const bool ok = r < n && k0 < k;
+            rb[0] = ok ? *reinterpret_cast<const int4*>(b + int64_t(r) * (k >> 1) + (k0 >> 1) + (tid & 1) * 16) : make_int4(0, 0, 0, 0);
+            rcodes = ok ? *reinterpret_cast<const uint16_t*>(w4.codes + int64_t(r) * (k >> 4) + (k0 >> 4) + (tid & 1) * 2) : 0u;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < B_CHUNKS; ++i) {
+                const int c = tid + i * 256, r = n0 + c / 4, col = k0 + (c % 4) * 16;
+                rb[i] = r < n && col < k ? *reinterpret_cast<const int4*>(b + int64_t(r) * k + col) : make_int4(0, 0, 0, 0);
+            }
         }
     };
     auto stash = [&](int stage) {
@@ -1263,10 +1397,27 @@ __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a
             *reinterpret_cast<int4*>(base + off) = ra[i];
             if constexpr (HILO) *reinterpret_cast<int4*>(base + L::A + off) = ra_lo[i];
         }
-        #pragma unroll
-        for (int i = 0; i < B_CHUNKS; ++i) {
-            const int c = tid + i * 256;
-            *reinterpret_cast<int4*>(base + L::A * (HILO ? 2 : 1) + (c / 4) * WMMA_LD + (c % 4) * 16) = rb[i];
+        if constexpr (W4) {
+            // decoded to INT8 weights in the INT8 tile layout: 16 bytes per group, the even input of each packed byte first
+            const uint8_t* const packed = reinterpret_cast<const uint8_t*>(&rb[0]);
+            int8_t* const row = base + L::A * (HILO ? 2 : 1) + (tid / 2) * WMMA_LD + (tid & 1) * 32;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const uint8_t* const levels = w4_lut + ((rcodes >> (8 * half)) & 0xFF) * 16;
+                uint32_t words[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t low = packed[half * 8 + 2 * j], high = packed[half * 8 + 2 * j + 1];
+                    words[j] = uint32_t(levels[low & 15]) | uint32_t(levels[low >> 4]) << 8 | uint32_t(levels[high & 15]) << 16 | uint32_t(levels[high >> 4]) << 24;
+                }
+                *reinterpret_cast<uint4*>(row + half * 16) = make_uint4(words[0], words[1], words[2], words[3]);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < B_CHUNKS; ++i) {
+                const int c = tid + i * 256;
+                *reinterpret_cast<int4*>(base + L::A * (HILO ? 2 : 1) + (c / 4) * WMMA_LD + (c % 4) * 16) = rb[i];
+            }
         }
     };
 
@@ -1370,12 +1521,12 @@ __global__ void __launch_bounds__(256) gemm_s8_wmma(const int8_t* __restrict__ a
     }
 }
 
-template<class T, int BM, bool HILO, bool BLOCKS, bool WGROUP = false>
+template<class T, int BM, bool HILO, bool BLOCKS, bool WGROUP = false, bool W4 = false>
 int launch_gemm_wmma(const int8_t* a, const int8_t* a_lo, const float* sa, const int8_t* b, const float* sb, const void* bias, const void* residual,
                      const void* rscale, void* y, int m, int n, int k, cudaStream_t stream) {
     const dim3 grid((n + WMMA_BN - 1) / WMMA_BN, (m + BM - 1) / BM);
-    gemm_s8_wmma<T, BM, HILO, BLOCKS, WGROUP><<<grid, 256, 0, stream>>>(a, a_lo, sa, b, sb, static_cast<const T*>(bias), static_cast<const T*>(residual),
-                                                                static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k);
+    gemm_s8_wmma<T, BM, HILO, BLOCKS, WGROUP, W4><<<grid, 256, 0, stream>>>(a, a_lo, sa, b, sb, static_cast<const T*>(bias), static_cast<const T*>(residual),
+                                                                static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k, launch_w4);
     return int(cudaGetLastError());
 }
 #endif  // WGP_AMD
@@ -1391,9 +1542,9 @@ int launch_gemm_wmma(const int8_t* a, const int8_t* a_lo, const float* sa, const
 #endif
 
 API int wq8_abi() { return 11; }
-// Optional features of this build (bit 0: per-(n, k-block) weight scales, GEMM variants 12-14; bit 1: wq8_rms_modulate_quantize), so that a newer
+// Optional features of this build (bit 0: per-(n, k-block) weight scales, GEMM variants 12-14; bit 1: wq8_rms_modulate_quantize; bit 2: W4 weights, wq8_gemm_w4), so that a newer
 // Python layer can tell an older library apart without an ABI change for current callers.
-API int wq8_features() { return 3; }
+API int wq8_features() { return 7; }
 
 template<class T, int GROUP, bool HILO, int ACT>
 int launch_quantize(const void* x, int8_t* hi, int8_t* lo, float* scale, int m, int k, int64_t ldx, const void* act_weight, float eps, cudaStream_t stream) {
@@ -1571,15 +1722,15 @@ API void wq8_gemm_workspace(int m, int n, int k, int variant, int sms, int split
     workspace_sizes<0>(m, n, k, sms, split, sizes);
 }
 
-template<class T, int VI>
+template<class T, int VI, bool W4 = false>
 int launch_gemm(const int8_t* a, const int8_t* a_lo, const float* sa, const int8_t* b, const float* sb, const void* bias, const void* residual,
                 const void* rscale, void* y, int m, int n, int k, int sms, int split, int* workspace, int* counters, cudaStream_t stream) {
     using V = Variant<VI>;
-    using C = GemmConfig<V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO>;
+    using C = GemmConfig<V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO, W4>;
     // segments (wq8_gemm_segments, per-channel weight scales) use their own instantiation: the plain kernel compiles as without them
-    auto plain = gemm_s8<T, V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO, V::CTAS, V::BLOCKS, V::WGROUP, false>;
-    auto segmented = gemm_s8<T, V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO, V::CTAS, V::BLOCKS, V::WGROUP, !V::WGROUP>;
-    if (V::WGROUP && launch_segments.rows) return -4;  // weights with per-block scales have no segmented form
+    auto plain = gemm_s8<T, V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO, V::CTAS, V::BLOCKS, V::WGROUP, false, W4>;
+    auto segmented = gemm_s8<T, V::BM, V::BN, V::BK, V::WM, V::WN, V::STAGES, V::HILO, V::CTAS, V::BLOCKS, V::WGROUP, !V::WGROUP && !W4, W4>;
+    if ((V::WGROUP || W4) && launch_segments.rows) return -4;  // weights with per-block scales or W4 weights have no segmented form
     static bool configured = false;
     if (!configured) {
         cudaFuncSetAttribute(plain, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
@@ -1589,7 +1740,8 @@ int launch_gemm(const int8_t* a, const int8_t* a_lo, const float* sa, const int8
     auto kernel = launch_segments.rows ? segmented : plain;
     const Schedule s = make_schedule<V>(m, n, k, sms, split);
     kernel<<<s.grid, C::THREADS, C::SMEM, stream>>>(a, a_lo, sa, b, sb, static_cast<const T*>(bias), static_cast<const T*>(residual),
-                                                    static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k, s, workspace, counters, launch_offset, launch_segments);
+                                                    static_cast<const T*>(rscale), static_cast<T*>(y), m, n, k, s, workspace, counters, launch_offset, launch_segments,
+                                                    launch_w4);
     return int(cudaGetLastError());
 }
 
@@ -1643,6 +1795,39 @@ template<class T> int dispatch_gemm(const int8_t* a, const int8_t* a_lo, const f
     }
     return launch_gemm<T, 0>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
 }
+
+// W4 weights (launch_w4): the 'exact' (7: the 128-row tile 1 has no room for two decoded tiles beside four stages) and 'block' (10, 11)
+// tiles and their Turing counterparts.
+template<class T> int dispatch_gemm_w4(const int8_t* a, const int8_t* a_lo, const float* sa, const int8_t* b, const float* sb, const void* bias,
+                                       const void* residual, const void* rscale, void* y, int m, int n, int k, int variant, int sms, int split,
+                                       int* workspace, int* counters, cudaStream_t stream) {
+    switch (device_variant(variant)) {
+        case 7: return launch_gemm<T, 7, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+        case 10: return launch_gemm<T, 10, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+        case 11: return launch_gemm<T, 11, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+        case 107: return launch_gemm<T, 107, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+        case 110: return launch_gemm<T, 110, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+        case 111: return launch_gemm<T, 111, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, sms, split, workspace, counters, stream);
+    }
+    return -3;
+}
+
+// wq8_gemm with W4 weights: b the packed indices (N, K / 2), codes the E4M3 scale codes (N, K / 16), codebook 16 FP32 levels (W4Ops), sb the
+// per-channel scales (N). K a multiple of 64; variant 7 (with a_lo) and 10 and 11 (per-block activation scales).
+API int wq8_gemm_w4(const int8_t* a, const int8_t* a_lo, const float* sa, const uint8_t* b, const uint8_t* codes, const float* codebook, const float* sb,
+                    const void* bias, const void* residual, const void* rscale, void* y, int m, int n, int k, int dtype, int variant, int sms, int split,
+                    int* workspace, int* counters, cudaStream_t stream) {
+    if (!m || !n) return 0;
+    if (k % 64) return -4;
+    if ((variant == 1 || variant == 7) != (a_lo != nullptr)) return -2;
+    launch_w4 = {codes, codebook};
+    const int8_t* packed = reinterpret_cast<const int8_t*>(b);
+    const int code = dtype == 0 ? dispatch_gemm_w4<__half>(a, a_lo, sa, packed, sb, bias, residual, rscale, y, m, n, k, variant, sms, split, workspace, counters, stream)
+                   : dtype == 1 ? dispatch_gemm_w4<__nv_bfloat16>(a, a_lo, sa, packed, sb, bias, residual, rscale, y, m, n, k, variant, sms, split, workspace, counters, stream)
+                   : -1;
+    launch_w4 = {};
+    return code;
+}
 #else
 // AMD: whole tiles (split and the workspace are unused); 0 / 2 / 1 = 128x128 tiles, 6 / 7 = 64x128 (row, HILO); per-block scales (10, 11)
 // and per-(n, k-block) weight scales (12, 13; 14 with HILO) use the 64x128 tile, whose INT32 and FP32 accumulators fit the 256 registers
@@ -1667,6 +1852,32 @@ template<class T> int dispatch_gemm(const int8_t* a, const int8_t* a_lo, const f
         case 14: return launch_gemm_wmma<T, 64, true, false, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, stream);
     }
     return -3;
+}
+
+// W4 weights (launch_w4): 'block' (10, 11) and 'exact' (7) on the 64-row tile.
+template<class T> int dispatch_gemm_w4(const int8_t* a, const int8_t* a_lo, const float* sa, const int8_t* b, const float* sb, const void* bias,
+                                       const void* residual, const void* rscale, void* y, int m, int n, int k, int variant, int sms, int split,
+                                       int* workspace, int* counters, cudaStream_t stream) {
+    switch (variant) {
+        case 10: case 11: return launch_gemm_wmma<T, 64, false, true, false, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, stream);
+        case 7: return launch_gemm_wmma<T, 64, true, false, false, true>(a, a_lo, sa, b, sb, bias, residual, rscale, y, m, n, k, stream);
+    }
+    return -3;
+}
+
+API int wq8_gemm_w4(const int8_t* a, const int8_t* a_lo, const float* sa, const uint8_t* b, const uint8_t* codes, const float* codebook, const float* sb,
+                    const void* bias, const void* residual, const void* rscale, void* y, int m, int n, int k, int dtype, int variant, int sms, int split,
+                    int* workspace, int* counters, cudaStream_t stream) {
+    if (!m || !n) return 0;
+    if (k % 64) return -4;
+    if ((variant == 7) != (a_lo != nullptr)) return -2;
+    launch_w4 = {codes, codebook};
+    const int8_t* packed = reinterpret_cast<const int8_t*>(b);
+    const int code = dtype == 0 ? dispatch_gemm_w4<__half>(a, a_lo, sa, packed, sb, bias, residual, rscale, y, m, n, k, variant, sms, split, workspace, counters, stream)
+                   : dtype == 1 ? dispatch_gemm_w4<__nv_bfloat16>(a, a_lo, sa, packed, sb, bias, residual, rscale, y, m, n, k, variant, sms, split, workspace, counters, stream)
+                   : -1;
+    launch_w4 = {};
+    return code;
 }
 #endif
 

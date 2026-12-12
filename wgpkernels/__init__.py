@@ -3,7 +3,7 @@
 version at run time; PyTorch supplies the tensors and the current stream).
 
 Kernel families:
-- wgpkernels.int8: INT8 weight linears (Quanto INT8 and ConvRot checkpoints).
+- wgpkernels.int8: INT8 weight linears (Quanto INT8 and ConvRot checkpoints) and W4A8 linears (4-bit weights decoded to their INT8 values inside the GEMM).
 - wgpkernels.fp8: FP8 (E4M3) block-scaled linears for FP8 checkpoints (DeepGEMM / CUTLASS GemmBlockwise semantics).
 - wgpkernels.ops: AdaLN, PixelNorm + SiLU, FP32-accumulating valid Conv3D (CUDA).
 - wgpkernels.attn: block-sparse INT8-QK attention over 64-token tiles for WanGP's VSA (CUDA, SageAttention / SpargeAttn-derived).
@@ -15,5 +15,5 @@ Kernel families:
 - wgpkernels.nvfp4: NVFP4 linears (activation quantizers, block-scaled FP4 GEMM), producers of NVFP4 activations fused with a SwiGLU or an RMSNorm and
   modulation, and routed NVFP4 / MXFP8 experts, for RTX 50 and RTX Spark, from LightX2V's lightx2v_kernel (Apache License 2.0, nvfp4/lightx2v/LICENSE).
 """
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 verbose_level = 1  # At 2 and above the autotuners report their searches and selected configurations.
