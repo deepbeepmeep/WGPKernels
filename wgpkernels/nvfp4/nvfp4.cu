@@ -1,6 +1,6 @@
 // Copyright (c) 2026 DeepBeepMeep - Apache License 2.0 (see LICENSE.txt)
 // NVFP4 linears and routed experts for compute capability 12.0 / 12.1 (RTX 50, RTX Spark), behind a C interface: the operators WanGP used from LightX2V's
-// lightx2v_kernel 0.0.4 (Apache License 2.0, lightx2v/LICENSE; the sources of each part say what they come from), the same kernels and launches, so
+// lightx2v_kernel 0.0.4 (Apache License 2.0, lightx2v/LICENSE; the sources of each part say what they come from), the same arithmetic, preserving
 // the same bits, plus WanGP's fused producers of NVFP4 activations (fused.cuh). Nothing is allocated here: the caller gives every output and workspace.
 // The GEMM is cuBLASLt's block-scaled FP4 matmul, called through the cuBLASLt library the process has loaded (PyTorch's).
 // Images: sm_120a and sm_121a only (the E2M1 conversions and the block-scaled MMA of the experts are architecture-specific features).
@@ -200,7 +200,8 @@ WGN_API int wgn_rms_modulate_quantize(const void* x, int64_t ldx, int rows, int 
 // ---- routed experts of prompt passes (moe_ops routed_prefill / inkling2_prefill / quantize_rows) -----------------------------------------------------------
 
 namespace {
-struct MoeLayout {  // the scratch of a pass, carved from one workspace in the order of the operator's allocations
+struct MoeLayout {  // byte offsets in the scratch of one pass
+  int64_t columns;
   int64_t sorted, tiles, meta, xq, xs, xo, h, hq, hs, ho, y, total;
 };
 
@@ -213,15 +214,23 @@ MoeLayout moe_layout(int kind, int64_t tokens, int64_t hidden, int64_t inter, in
   l.sorted = take(4 * std::max<int64_t>(pairs, 1));
   l.tiles = take(16 * max_tiles);
   l.meta = take(8);
+  // The down projection and its slot sum need only the quantized intermediate and routing data.
+  // Use the same BF16 storage for gate/up and down, and the same quantized storage for input
+  // and intermediate. Their producers and consumers run in order on one stream.
+  // For large NVFP4 passes reduce the down projection a stripe at a time. Each weight row is
+  // still read for the same tiles. Keep short passes in a single launch.
+  l.columns = nv && pairs >= 32768 ? std::min<int64_t>(hidden, std::max<int64_t>(512, inter / 128 * 128)) : hidden;
+  l.h = l.y = take(2 * pairs * std::max(inter, l.columns));
+  const int64_t quantized = at;
   l.xq = take(tokens * (nv ? hidden / 2 : hidden));
   l.xs = take(tokens * inkling2_moe::scale_stride(hidden, kind));
   l.xo = take(4 * (nv ? tokens : 0));
-  l.h = take(2 * pairs * inter);
+  const int64_t input_end = at;
+  at = quantized;
   l.hq = take(pairs * (nv ? inter / 2 : inter));
   l.hs = take(pairs * inkling2_moe::scale_stride(inter, kind));
   l.ho = take(4 * (nv ? pairs : 0));
-  l.y = take(2 * pairs * hidden);
-  l.total = at;
+  l.total = std::max(input_end, at);
   return l;
 }
 
@@ -267,26 +276,30 @@ WGN_API int wgn_moe_prefill(void* out, int out_float, const void* x, const void*
     float* xop = nv ? reinterpret_cast<float*>(w + l.xo) : nullptr;
     float* hop = nv ? reinterpret_cast<float*>(w + l.ho) : nullptr;
     quantize(kind, bx, tokens, (int)hidden, nullptr, xq, xs, xop, stream);
-    const dim3 grid_gu((unsigned)max_tiles, (unsigned)((inter + 63) / 64)), grid_dn((unsigned)max_tiles, (unsigned)((hidden + 127) / 128));
+    const dim3 grid_gu((unsigned)max_tiles, (unsigned)((inter + 63) / 64));
     const int H = (int)hidden, I = (int)inter;
-    if (nv) {
-      dispatch_gemm<NVFP4, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, xop, bh, nullptr, cap_gate, cap_up, H, I);
-      quantize(kind, bh, pairs, I, meta + 1, hq, hs, hop, stream);
-      dispatch_gemm<NVFP4, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, hop, by, nullptr, 0.0f, 0.0f, I, H);
-    } else {
-      dispatch_gemm<MXFP8, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, nullptr, bh, nullptr, cap_gate, cap_up, H, I);
-      quantize(kind, bh, pairs, I, meta + 1, hq, hs, nullptr, stream);
-      dispatch_gemm<MXFP8, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, nullptr, by, nullptr, 0.0f, 0.0f, I, H);
-    }
-    const int threads = (int)std::min<int64_t>(512, (hidden / 8 + 31) / 32 * 32);
-    if (ids_wide && out_float)
-      sum_slots<int64_t, float><<<tokens, threads, 0, stream>>>(by, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out));
-    else if (ids_wide)
-      sum_slots<int64_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out));
-    else if (out_float)
-      sum_slots<int32_t, float><<<tokens, threads, 0, stream>>>(by, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out));
+    if (nv)
+      dispatch_gemm<NVFP4, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, xop, bh, nullptr, cap_gate, cap_up, H, I, 0);
     else
-      sum_slots<int32_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out));
+      dispatch_gemm<MXFP8, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, nullptr, bh, nullptr, cap_gate, cap_up, H, I, 0);
+    quantize(kind, bh, pairs, I, meta + 1, hq, hs, hop, stream);
+    for (int col = 0; col < H; col += (int)l.columns) {
+      const int width = std::min((int)l.columns, H - col);
+      const dim3 grid_dn((unsigned)max_tiles, (unsigned)((width + 127) / 128));
+      if (nv)
+        dispatch_gemm<NVFP4, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, hop, by, nullptr, 0.0f, 0.0f, I, width, col);
+      else
+        dispatch_gemm<MXFP8, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, nullptr, by, nullptr, 0.0f, 0.0f, I, width, 0);
+      const int threads = std::min(512, (width / 8 + 31) / 32 * 32);
+      if (ids_wide && out_float)
+        sum_slots<int64_t, float><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col);
+      else if (ids_wide)
+        sum_slots<int64_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col);
+      else if (out_float)
+        sum_slots<int32_t, float><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col);
+      else
+        sum_slots<int32_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col);
+    }
   }
   return launched();
 }

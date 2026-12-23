@@ -1,6 +1,6 @@
 # Copyright (c) 2026 DeepBeepMeep - Apache License 2.0 (see LICENSE.txt)
 # The quantizers, GEMM and routed-expert kernels are those of LightX2V's lightx2v_kernel 0.0.4 as WanGP built it (Apache License 2.0,
-# https://github.com/ModelTC/LightX2V; lightx2v/LICENSE), behind a C interface: the same launches, so the same bits.
+# https://github.com/ModelTC/LightX2V; lightx2v/LICENSE), behind a C interface: the same arithmetic, with shared scratch for prompt passes.
 """NVFP4 linears and routed experts on compute capability 12.0 / 12.1 (RTX 50, RTX Spark): activation quantizers (scaled_nvfp4_quant and its second
 version with either nibble order), the block-scaled FP4 GEMM (cuBLASLt's, with its plan prepared once per problem), producers of NVFP4 activations fused
 with the operation that makes them (swiglu_quantize, rms_modulate_quantize: the bits of the separate passes), and the routed experts of prompt passes

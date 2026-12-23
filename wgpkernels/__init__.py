@@ -15,5 +15,5 @@ Kernel families:
 - wgpkernels.nvfp4: NVFP4 linears (activation quantizers, block-scaled FP4 GEMM), producers of NVFP4 activations fused with a SwiGLU or an RMSNorm and
   modulation, and routed NVFP4 / MXFP8 experts, for RTX 50 and RTX Spark, from LightX2V's lightx2v_kernel (Apache License 2.0, nvfp4/lightx2v/LICENSE).
 """
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 verbose_level = 1  # At 2 and above the autotuners report their searches and selected configurations.

@@ -1,6 +1,6 @@
 // From WanGP's build of LightX2V's lightx2v_kernel (lightx2v_kernel/csrc/moe/inkling2_moe_sm120.cu, moe_ops 0.0.4): the routed-expert kernels of
-// prompt passes, unchanged; the PyTorch operator around them is replaced by WGPKernels' C interface (../nvfp4.cu), which allocates nothing.
-// Copyright (c) 2026 DeepBeepMeep - modifications for WGPKernels: the PyTorch glue removed, Apache License 2.0
+// prompt passes, with down-projection stripes and a strided slot sum. WGPKernels' C interface (../nvfp4.cu) allocates nothing.
+// Copyright (c) 2026 DeepBeepMeep - modifications for WGPKernels include the projection layout and removal of the PyTorch glue, Apache License 2.0
 //
 // Routed experts for prompt passes on Blackwell block-scaled tensor cores (sm_120a / sm_121a), made for Inkling 2, for any widths: hidden and
 // intermediate sizes are arguments (multiples of 64 for NVFP4, of 128 for MXFP8), the block scales stream with the pipeline stages, so the
@@ -315,14 +315,14 @@ constexpr int smem_bytes() {
 }
 
 // GU: act = quantized hidden rows by token (K = hidden), writes h (BF16 [places, N = intermediate]) by place; DN: act = quantized h by place
-// (K = intermediate), writes y (BF16 [pairs, N = hidden]) by pair. The rows of a last block past N are read from the expert's first rows,
+// (K = intermediate), writes a stripe of y (BF16 [pairs, N] starting at hidden column col) by pair. The rows of a last block past N are read from the expert's first rows,
 // computed, never stored. raw (debug, may be null): the float32 sums before their BF16 rounding (GU [places, 2 * N] gate / up interleaved as
 // the weight rows, DN [pairs, N]).
 template <int KIND, bool GU, int TR>
 __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ table, int stride, const int4* __restrict__ tiles, const int* __restrict__ meta,
                                                     const int* __restrict__ sorted, int topk, const float* __restrict__ probs, const uint8_t* __restrict__ act,
                                                     const uint8_t* __restrict__ act_scales, const float* __restrict__ act_outer, __nv_bfloat16* __restrict__ out,
-                                                    float* __restrict__ raw, float cap_gate, float cap_up, int K, int N) {
+                                                    float* __restrict__ raw, float cap_gate, float cap_up, int K, int N, int col) {
 #if defined(INK_BLOCK_SCALED)
   using G = Stage<KIND>;
   constexpr int KS = G::KS, STRIDE = G::STRIDE, WORDS = G::WORDS;
@@ -345,8 +345,8 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wf = warp / N_WN, wn = warp % N_WN, nb0 = 16 * wn;
   const int g = lane >> 2, tig = lane & 3, lm = lane >> 3, l8 = lane & 7, tidx_a = g + (tig & 1) * 8;
   const int64_t* entry = table + (int64_t)expert * stride;
-  const uint8_t* weights = reinterpret_cast<const uint8_t*>(entry[GU ? 0 : 1]);
-  const uint8_t* wscales = reinterpret_cast<const uint8_t*>(entry[GU ? 2 : 3]);
+  const uint8_t* weights = reinterpret_cast<const uint8_t*>(entry[GU ? 0 : 1]) + (GU ? 0 : (int64_t)col * row_bytes);
+  const uint8_t* wscales = reinterpret_cast<const uint8_t*>(entry[GU ? 2 : 3]) + (GU ? 0 : (int64_t)col * scale_bytes);
 
   if (tid < TR) {
     const int r = tid < nrows ? tid : 0;  // columns past the tile read its first row: computed, never stored
@@ -510,7 +510,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
 
 // ---- the sum of a token's expert outputs, float32 in slot order --------------------------------------------------------------------------
 template <typename Id, typename Out>
-__global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict__ y, int hidden, const Id* __restrict__ ids, int topk, const int64_t* __restrict__ table,
+__global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict__ y, int hidden, int out_stride, const Id* __restrict__ ids, int topk, const int64_t* __restrict__ table,
                                                   int stride, int experts, Out* __restrict__ out) {
   const int64_t token = blockIdx.x;
   for (int c = 8 * threadIdx.x; c < hidden; c += 8 * blockDim.x) {
@@ -529,9 +529,9 @@ __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       if constexpr (sizeof(Out) == 4)
-        out[token * hidden + c + j] = total[j];
+        out[token * out_stride + c + j] = total[j];
       else
-        out[token * hidden + c + j] = __float2bfloat16_rn(total[j]);
+        out[token * out_stride + c + j] = __float2bfloat16_rn(total[j]);
     }
   }
 }
@@ -539,25 +539,25 @@ __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict
 // ---- host ----------------------------------------------------------------------------------------------------------------------------------
 template <int KIND, bool GU, int TR>
 void launch_gemm(dim3 grid, cudaStream_t stream, const int64_t* table, int stride, const int4* tiles, const int* meta, const int* sorted, int topk, const float* probs,
-                 const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N) {
+                 const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N, int col) {
   constexpr int bytes = smem_bytes<KIND, TR>();
   static const bool configured = [&] {
     cudaFuncSetAttribute(grouped_gemm<KIND, GU, TR>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     return true;
   }();
   (void)configured;
-  grouped_gemm<KIND, GU, TR><<<grid, 256, bytes, stream>>>(table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N);
+  grouped_gemm<KIND, GU, TR><<<grid, 256, bytes, stream>>>(table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
 }
 
 template <int KIND, bool GU>
 void dispatch_gemm(int tr, dim3 grid, cudaStream_t stream, const int64_t* table, int stride, const int4* tiles, const int* meta, const int* sorted, int topk, const float* probs,
-                   const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N) {
+                   const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N, int col) {
   if (tr == 16)
-    launch_gemm<KIND, GU, 16>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N);
+    launch_gemm<KIND, GU, 16>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
   else if (tr == 32)
-    launch_gemm<KIND, GU, 32>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N);
+    launch_gemm<KIND, GU, 32>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
   else
-    launch_gemm<KIND, GU, 64>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N);
+    launch_gemm<KIND, GU, 64>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
 }
 
 int default_tile_rows(int64_t pairs, int experts) {

@@ -79,15 +79,16 @@ numerical precision, speed, memory usage and graph replay remain unvalidated, so
 
 ## Installation
 
-Pick the wheel matching your platform and CUDA stack. A wheel serves every Python and PyTorch version of its platform.
+Choose the wheel for your platform and PyTorch build. Version 1.8.1 reduces temporary GPU memory during long prompt passes
+with NVFP4 and MXFP8 routed experts on supported CUDA 13 GPUs. CUDA 12.8 and ROCm 10 keep their 1.8.0 wheels.
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-win_amd64.whl
 # Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1; no nvfp4 library)
 pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-linux_x86_64.whl
 # Linux, PyTorch with CUDA 12.8 (no nvfp4 library)
 pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
@@ -278,14 +279,17 @@ if moe.supported(2048, 512, 8):
 
 ## NVFP4 linears and experts (`wgpkernels.nvfp4`)
 
-The NVFP4 operators of LightX2V's `lightx2v_kernel` 0.0.4 as WanGP built and uses them (Apache License 2.0, notices in `wgpkernels/nvfp4/lightx2v`),
-behind the C interface of the other libraries, with the same kernels and launches, hence the same results bit for bit:
+WanGP's NVFP4 operators come from LightX2V's `lightx2v_kernel` 0.0.4 (Apache License 2.0, notices in `wgpkernels/nvfp4/lightx2v`).
+They use the C interface of the other libraries and preserve the original arithmetic.
+
 - `scaled_nvfp4_quant(x, global_scale)` and `scaled_nvfp4_quant_v2(x, input_scale, hi_first, inverse_scale)`: E2M1 codes and E4M3 block scales of 16
   values in the tiled layout of the block-scaled GEMM (the second version writes either nibble order and its scale padding);
 - `nvfp4_mm(out, a, b, scales_a, scales_b, alpha, bias=None)` and `cutlass_scaled_nvfp4_mm(...)`: cuBLASLt's block-scaled FP4 matmul, its plan prepared
   once per problem, FP16 or BF16 output. It calls the cuBLASLt library PyTorch has loaded;
-- `routed_prefill(...)` / `inkling2_prefill(...)` / `quantize_rows(...)`: routed NVFP4 / MXFP8 experts of prompt passes on block-scaled tensor cores;
-  `nvfp4_relu2_decode(...)`: the single-token squared-ReLU experts of Nemotron Image.
+- `routed_prefill(...)` / `inkling2_prefill(...)` / `quantize_rows(...)`: routed NVFP4 / MXFP8 experts of prompt passes on block-scaled tensor cores.
+  The two projections share BF16 scratch and the quantizers reuse one buffer. Large NVFP4 passes compute the down projection in
+  column groups and sum each group in the original slot order before reusing its storage.
+- `nvfp4_relu2_decode(...)` handles the single-token squared-ReLU experts of Nemotron Image.
 
 Two producers make NVFP4 activations in one pass with the bits of the passes they replace: `swiglu_quantize(h, input_scale, ...)`, from rows
 `[gate | value]` (the activation rounded as WanGP's SwiGLU rounds it, then quantized as `scaled_nvfp4_quant_v2`), and `rms_modulate_quantize(x, eps,
