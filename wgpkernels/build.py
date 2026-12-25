@@ -16,13 +16,13 @@ PACKAGE = Path(__file__).resolve().parent
 # SASS for every listed architecture plus PTX for the newest, so later GPUs JIT once. Turing (sm_75) runs the INT8 kernels with synchronous copies and m8n8k16 MMAs,
 # and the FP8 kernels on E4M3 decoded to FP16 (E4M3 tensor cores from sm_89); the activation / convolution, VSA attention and experts libraries need SM80.
 DEFAULT_ARCHS = "all"
-MIN_ARCH = {"int8": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80, "fp8rows": 120, "moe": 89, "nvfp4": 120}  # fp8rows: its E4M3 conversions and launch choices were written on RTX 50; moe: its E4M3 scale conversions
+MIN_ARCH = {"int4": 75, "int8": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80, "fp8rows": 120, "moe": 89, "nvfp4": 120}  # fp8rows: its E4M3 conversions and launch choices were written on RTX 50; moe: its E4M3 scale conversions
 FEATURE_ARCHS = {"moe": (100, 120, 121), "nvfp4": (120, 121)}  # images built for the architecture-specific feature set (sm_120a ...), which run on that architecture only: moe's E2M1 conversions
 IMAGE_ONLY = {"nvfp4"}  # no PTX for later GPUs: nvfp4 is made of architecture-specific code (E2M1 conversions, block-scaled MMA) for sm_120a / sm_121a only
 LINK = {"nvfp4": ["-lcublasLt"]}  # nvfp4's GEMM: cuBLASLt's block-scaled matmul, the library PyTorch loads
 DEFAULT_HIP_ARCHS = "gfx1200,gfx1201"  # RDNA4: the AMD targets need rocWMMA's gfx12 WMMA
 # library name -> CUDA source, relative to the package
-LIBRARIES = {"int8": "int8/int8_gemm.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu", "fp8rows": "fp8rows/fp8_rows.cu", "moe": "moe/moe.cu", "nvfp4": "nvfp4/nvfp4.cu"}
+LIBRARIES = {"int4": "int4/int4_gemm.cu", "int8": "int8/int8_gemm.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu", "fp8rows": "fp8rows/fp8_rows.cu", "moe": "moe/moe.cu", "nvfp4": "nvfp4/nvfp4.cu"}
 
 
 def library_file(name):
@@ -136,7 +136,7 @@ def build_hip(name="int8", archs=DEFAULT_HIP_ARCHS, output=None, rocm=None, verb
         raise ValueError("The ops library uses NVIDIA WMMA; use the independent Triton/PyTorch operations on HIP")
     if name == "attn":
         raise ValueError("The VSA attention library is CUDA-only (SageAttention-derived PTX); WanGP falls back to its Triton path on HIP")
-    if name in ("experts", "fp8rows", "moe", "nvfp4"):
+    if name in ("int4", "experts", "fp8rows", "moe", "nvfp4"):
         raise ValueError(f"The {name} library has no HIP build")
     rocm = Path(rocm)
     target = Path(output or library_file(name)).resolve()
@@ -161,7 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", default="int8", choices=sorted(LIBRARIES) + ["lmparts"])
     parser.add_argument("--work", type=Path, default=None, help="lmparts: the folder of its objects, kept between builds")
-    parser.add_argument("--arch", default=None, help="all supported targets (default: SM75+ for int8 / fp8, SM80+ for ops / attn; for lmparts 120a,121a,89 less what the nvcc cannot target), comma separated SM versions (CUDA), or gfx targets (HIP)")
+    parser.add_argument("--arch", default=None, help="all supported targets (default: SM75+ for int4 / int8 / fp8, SM80+ for ops / attn; for lmparts 120a,121a,89 less what the nvcc cannot target), comma separated SM versions (CUDA), or gfx targets (HIP)")
     parser.add_argument("--ptx", action="store_true", help="lmparts: a test library of PTX for the architectures of --arch (e.g. --arch 89: the RTX 40 code, run by a later GPU)")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--nvcc", default="nvcc")

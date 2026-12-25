@@ -57,7 +57,7 @@ reach 7-13%.
 
 ## Requirements
 
-- NVIDIA GPU with compute capability 7.5 or newer for the INT8 and FP8 kernels (RTX 20XX, Quadro RTX, T4, then RTX 30XX, 40XX, 50XX, A100,
+- NVIDIA GPU with compute capability 7.5 or newer with Tensor Cores for the INT4, INT8 and FP8 kernels (RTX 20XX, Quadro RTX, T4, then RTX 30XX, 40XX, 50XX, A100,
   H100, B200 and later; GTX 16XX, without tensor cores, is untested), 8.0 or newer for the activation / convolution kernels, Windows or Linux
   x86_64.
 - LM decoding kernels: `lmparts` on RTX 50XX, RTX 40XX and, in the CUDA 13 builds, RTX Spark (compute capability 12.1); its routed NVFP4 experts
@@ -67,7 +67,7 @@ reach 7-13%.
 - Driver: R570 or newer for the CUDA 12.8 builds (`+cu128`), R580 or newer for the CUDA 13 builds (`+cu130`).
 - Linux: glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 or later).
 
-Source builds include every base target supported by the selected CUDA toolkit (SM75+ for the INT8 and FP8 libraries, SM80+ for the
+Source builds include every base target supported by the selected CUDA toolkit (SM75+ for the INT4, INT8 and FP8 libraries, SM80+ for the
 activation / convolution library), plus PTX for its newest target. On Turing (SM75) the INT8 kernels use synchronous copies and m8n8k16
 MMAs.
 Validation was performed on an RTX 5090; on other GPUs, run `selftest()` (WanGP does it before selecting the INT8 kernels).
@@ -79,18 +79,19 @@ numerical precision, speed, memory usage and graph replay remain unvalidated, so
 
 ## Installation
 
-Choose the wheel for your platform and PyTorch build. Version 1.8.1 reduces temporary GPU memory during long prompt passes
-with NVFP4 and MXFP8 routed experts on supported CUDA 13 GPUs. CUDA 12.8 and ROCm 10 keep their 1.8.0 wheels.
+Choose the wheel for your platform and PyTorch build. Version 1.9.0 adds signed W4A4 on CUDA 12.8 and 13.0.
+ROCm 10 keeps its 1.8.0 wheels. If you have the separate INT4 preview installed, run
+`python -m pip uninstall wgpkernels-int4-preview` before installing the new wheel to avoid overlapping files.
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-win_amd64.whl
 # Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1; no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.1/wgpkernels-1.8.1%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-linux_x86_64.whl
 # Linux, PyTorch with CUDA 12.8 (no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
 pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
@@ -141,6 +142,29 @@ programmatic dependents of the stream's previous kernel: they load their first w
 its output or writing anything. Results are unchanged; chains of small linears (the decoding passes of a language model) lose the idle
 time between launches. The environment variable `WGP_LLM_DISABLE=pdl`, set before the first call, turns these launches back into
 ordinary ones.
+
+## Signed W4A4 linears
+
+The CUDA wheels include `wgpkernels.int4`. For a source build, run `python -m wgpkernels.build --library int4`.
+Turing, Ampere and Ada use signed INT4 Tensor Core instructions. On SM90 and newer GPUs, including Blackwell,
+the kernel expands packed values in registers and uses INT8 Tensor Core instructions. Inputs stay packed in memory.
+
+```python
+from wgpkernels.int4 import ScaledInt4
+
+kernel = ScaledInt4()
+# W[N,K], X[M,K] and optional bias[N] are contiguous CUDA BF16 tensors.
+# K must be divisible by 64 and N by 8. Pack weights once, outside inference.
+weight = kernel.pack(W, rotate=True, fit=True, clip=0.86)
+activation = kernel.pack(X, rotate=True, clip=0.90)
+Y = kernel.mm(activation, weight, bias)
+```
+
+Each row stores two signed values per byte, low nibble first, with one FP16 scale per 64 columns. Products
+accumulate in FP32 across groups and round once to BF16. Both operands must use the same rotation setting.
+WanGP's W4A4 ConvRot path rotates each group with a signed Hadamard transform and fits the weight scales once.
+The activation scales are computed for each input. The clipping fractions above are examples. Validate them
+on representative inputs. Pack from the original weights because W4A8 and NVFP4 use different encodings.
 
 ## FP8 block-scaled linears
 
