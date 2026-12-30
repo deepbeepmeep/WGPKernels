@@ -79,23 +79,23 @@ numerical precision, speed, memory usage and graph replay remain unvalidated, so
 
 ## Installation
 
-Choose the wheel for your platform and PyTorch build. Version 1.9.0 adds signed W4A4 on CUDA 12.8 and 13.0.
-ROCm 10 keeps its 1.8.0 wheels. If you have the separate INT4 preview installed, run
+Choose the wheel for your platform and PyTorch build. Version 1.9.1 adds optional two-term NVFP4 activations and reusable expert bank state on CUDA 13.0.
+The CUDA 12.8 and ROCm 10 wheels retain their supported kernel families. If you have the separate INT4 preview installed, run
 `python -m pip uninstall wgpkernels-int4-preview` before installing the new wheel to avoid overlapping files.
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu130-py3-none-win_amd64.whl
 # Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1; no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu130-py3-none-linux_x86_64.whl
 # Linux, PyTorch with CUDA 12.8 (no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.0/wgpkernels-1.9.0%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.8.0/wgpkernels-1.8.0%2Brocm100-py3-none-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 ## Usage
@@ -314,6 +314,18 @@ They use the C interface of the other libraries and preserve the original arithm
   The two projections share BF16 scratch and the quantizers reuse one buffer. Large NVFP4 passes compute the down projection in
   column groups and sum each group in the original slot order before reusing its storage.
 - `nvfp4_relu2_decode(...)` handles the single-token squared-ReLU experts of Nemotron Image.
+
+The optional `wgpkernels.nvfp4.two_term` entry points use a second NVFP4 term for the signed activation residual.
+`quantize(x)` packs both terms for contiguous BF16 input rows of width divisible by 256, with unit input scale and high nibble first.
+`linear(out, packed, weight, scales, alpha, bias=None)` accumulates both products into one BF16 output and applies bias once.
+`swiglu7_prefill(x, ids, probs, table)` takes tiled 512 → 2048 → 512 experts with separate gate and up halves,
+and applies routing probabilities after the down projection. Use `two_term.supported(device_index)` to check availability.
+For streamed experts, `swiglu7_pass(x, ids, probs, table, max_rows)` returns a pass for one bank or `None` if
+the loaded library or scratch budget requires the ordinary prefill path. Call `pass_.run(table)` on the same stream
+for each batch, with zero pointer rows for absent experts. This reuses the packed inputs and sorted routing until
+the pass is released. Each call updates and returns the same FP32 accumulator. The final addition follows the
+per-batch slot reduction, so keep the original batch order. Keep the inputs unchanged for the lifetime of the pass.
+These operations are selected per call and leave other NVFP4 operations unchanged.
 
 Two producers make NVFP4 activations in one pass with the bits of the passes they replace: `swiglu_quantize(h, input_scale, ...)`, from rows
 `[gate | value]` (the activation rounded as WanGP's SwiGLU rounds it, then quantized as `scaled_nvfp4_quant_v2`), and `rms_modulate_quantize(x, eps,

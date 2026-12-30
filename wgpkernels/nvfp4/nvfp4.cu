@@ -106,8 +106,8 @@ WGN_API int wgn_mm_algo_count(int64_t m, int64_t n, int64_t k, int out_type, int
 // D[m, n] = alpha * A[m, k] B[n, k]^T (+ bias[n]): A / B E2M1 codes [rows, k / 2] (contiguous), their E4M3 block scales tiled and padded, alpha a float32
 // device scalar, D contiguous. cutlass_scaled_nvfp4_mm_sm120's cuBLASLt matmul (BF16 output) and nvfp4_mm_v2_sm120 (FP16 or BF16): the same call.
 // workspace: at least wgn_mm_workspace bytes.
-WGN_API int wgn_mm(void* d, const uint8_t* a, const uint8_t* b, const uint8_t* a_sf, const uint8_t* b_sf, const float* alpha, const void* bias, int64_t m, int64_t n,
-                   int64_t k, int out_type, int bias_type, int algo, void* workspace, int64_t workspace_bytes, cudaStream_t stream) {
+static int matmul(void* d, const uint8_t* a, const uint8_t* b, const uint8_t* a_sf, const uint8_t* b_sf, const float* alpha, const void* bias, int64_t m, int64_t n,
+                   int64_t k, int out_type, int bias_type, int algo, void* workspace, int64_t workspace_bytes, cudaStream_t stream, bool accumulate) {
   if (k % 32 || n % 32 || m < 0) return WGN_ARGUMENT;
   if (m == 0) return WGN_OK;
   int device = 0;
@@ -124,10 +124,21 @@ WGN_API int wgn_mm(void* d, const uint8_t* a, const uint8_t* b, const uint8_t* a
       (bias != nullptr && cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)) != CUBLAS_STATUS_SUCCESS))
     return WGN_CUBLAS;
   const size_t ws_size = choice.workspaceSize;
-  if (cublasLtMatmul(nvfp4_v2::thread_state.handle, plan->op, alpha, b, plan->a, a, plan->b, nvfp4_v2::device_zero(), d, plan->c, d, plan->c, &choice.algo,
+  if (cublasLtMatmul(nvfp4_v2::thread_state.handle, plan->op, alpha, b, plan->a, a, plan->b, accumulate ? nvfp4_v2::device_one() : nvfp4_v2::device_zero(), d, plan->c, d, plan->c, &choice.algo,
                      ws_size ? workspace : nullptr, ws_size, stream) != CUBLAS_STATUS_SUCCESS)
     return WGN_CUBLAS;
   return launched();
+}
+
+WGN_API int wgn_mm(void* d, const uint8_t* a, const uint8_t* b, const uint8_t* a_sf, const uint8_t* b_sf, const float* alpha, const void* bias, int64_t m, int64_t n,
+                   int64_t k, int out_type, int bias_type, int algo, void* workspace, int64_t workspace_bytes, cudaStream_t stream) {
+  return matmul(d, a, b, a_sf, b_sf, alpha, bias, m, n, k, out_type, bias_type, algo, workspace, workspace_bytes, stream, false);
+}
+
+// Add the main product into the result of the signed residual product. The bias is applied only here.
+WGN_API int wgn_mm_add(void* d, const uint8_t* a, const uint8_t* b, const uint8_t* a_sf, const uint8_t* b_sf, const float* alpha, const void* bias, int64_t m, int64_t n,
+                   int64_t k, int out_type, int bias_type, int algo, void* workspace, int64_t workspace_bytes, cudaStream_t stream) {
+  return matmul(d, a, b, a_sf, b_sf, alpha, bias, m, n, k, out_type, bias_type, algo, workspace, workspace_bytes, stream, true);
 }
 
 // Rows [gate | value] of h (BF16 [rows, 2 cols], row stride ldh) -> NVFP4 codes and scales of silu(gate) * value, as wgn_quantize version 2 of the BF16
@@ -205,7 +216,7 @@ struct MoeLayout {  // byte offsets in the scratch of one pass
   int64_t sorted, tiles, meta, xq, xs, xo, h, hq, hs, ho, y, total;
 };
 
-MoeLayout moe_layout(int kind, int64_t tokens, int64_t hidden, int64_t inter, int64_t topk, int experts, int tr) {
+MoeLayout moe_layout(int kind, int64_t tokens, int64_t hidden, int64_t inter, int64_t topk, int experts, int tr, int terms = 1) {
   const bool nv = kind == inkling2_moe::NVFP4;
   const int64_t pairs = tokens * topk, max_tiles = (pairs + tr - 1) / tr + experts;
   MoeLayout l;
@@ -222,13 +233,13 @@ MoeLayout moe_layout(int kind, int64_t tokens, int64_t hidden, int64_t inter, in
   l.columns = nv && pairs >= 32768 ? std::min<int64_t>(hidden, std::max<int64_t>(512, inter / 128 * 128)) : hidden;
   l.h = l.y = take(2 * pairs * std::max(inter, l.columns));
   const int64_t quantized = at;
-  l.xq = take(tokens * (nv ? hidden / 2 : hidden));
-  l.xs = take(tokens * inkling2_moe::scale_stride(hidden, kind));
+  l.xq = take(terms * tokens * (nv ? hidden / 2 : hidden));
+  l.xs = take(terms * tokens * inkling2_moe::scale_stride(hidden, kind));
   l.xo = take(4 * (nv ? tokens : 0));
   const int64_t input_end = at;
   at = quantized;
-  l.hq = take(pairs * (nv ? inter / 2 : inter));
-  l.hs = take(pairs * inkling2_moe::scale_stride(inter, kind));
+  l.hq = take(terms * pairs * (nv ? inter / 2 : inter));
+  l.hs = take(terms * pairs * inkling2_moe::scale_stride(inter, kind));
   l.ho = take(4 * (nv ? pairs : 0));
   l.total = std::max(input_end, at);
   return l;
@@ -244,28 +255,42 @@ WGN_API int64_t wgn_moe_workspace(int kind, int64_t tokens, int64_t hidden, int6
   return moe_layout(kind, tokens, hidden, inter, topk, experts, tr).total;
 }
 
+// Per-bank data live until the last batch. Only the two-term tiled expert path uses these.
+struct PairRows {
+  const int *sorted, *offsets;
+  const uint8_t *codes, *scales;
+  const float* outer;
+};
+
 // routed_prefill: out [tokens, hidden] (out_float: float32, else BF16) = the sum over the routed pairs; x BF16 [tokens, hidden]; ids int32 / int64 (ids_wide)
 // [tokens, topk]; probs float32; table int64 [experts, stride] (NVFP4: 6 columns or more, MXFP8: 4); kind 0 NVFP4, 1 MXFP8; tile_rows 16 / 32 / 64 or 0 for
 // the default. workspace: wgn_moe_workspace bytes.
-WGN_API int wgn_moe_prefill(void* out, int out_float, const void* x, const void* ids, int ids_wide, const float* probs, const int64_t* table, int experts, int stride,
+template <bool PAIR>
+static int routed_prefill(void* out, int out_float, const void* x, const void* ids, int ids_wide, const float* probs, const int64_t* table, int experts, int stride,
                             int kind, int64_t tokens, int64_t hidden, int64_t inter, int64_t topk, float cap_gate, float cap_up, int tile_rows, void* workspace,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, const PairRows* prepared = nullptr, bool add = false) {
   using namespace inkling2_moe;
   const int64_t pairs = tokens * topk;
   if ((kind != NVFP4 && kind != MXFP8) || !moe_widths(hidden, kind) || !moe_widths(inter, kind) || experts > kMaxExperts || stride < (kind == NVFP4 ? 6 : 4) ||
       pairs >= (int64_t(1) << 30))
     return WGN_ARGUMENT;
+  if constexpr (PAIR) {
+    if (kind != NVFP4 || hidden != 512 || inter != 2048) return WGN_ARGUMENT;
+  }
   const int tr = tile_rows ? tile_rows : default_tile_rows(pairs, experts);
   if (tr != 16 && tr != 32 && tr != 64) return WGN_ARGUMENT;
-  const MoeLayout l = moe_layout(kind, tokens, hidden, inter, topk, experts, tr);
+  const MoeLayout l = moe_layout(kind, tokens, hidden, inter, topk, experts, tr, PAIR ? 2 : 1);
   char* w = static_cast<char*>(workspace);
   const int64_t max_tiles = (pairs + tr - 1) / tr + experts;
-  int* sorted = reinterpret_cast<int*>(w + l.sorted);
+  int* indices = reinterpret_cast<int*>(w + l.sorted);
+  const int* sorted = prepared ? prepared->sorted : indices;
   int4* tiles = reinterpret_cast<int4*>(w + l.tiles);
   int* meta = reinterpret_cast<int*>(w + l.meta);
-  if (pairs) {
-    if (ids_wide) bin_pairs<int64_t><<<1, 1024, 0, stream>>>(static_cast<const int64_t*>(ids), (int)pairs, table, stride, experts, tr, sorted, tiles, meta);
-    else bin_pairs<int32_t><<<1, 1024, 0, stream>>>(static_cast<const int32_t*>(ids), (int)pairs, table, stride, experts, tr, sorted, tiles, meta);
+  if (prepared) {
+    select_tiles<<<1, kMaxExperts, 0, stream>>>(prepared->offsets, table, stride, experts, tr, tiles, meta);
+  } else if (pairs) {
+    if (ids_wide) bin_pairs<int64_t><<<1, 1024, 0, stream>>>(static_cast<const int64_t*>(ids), (int)pairs, table, stride, experts, tr, indices, tiles, meta);
+    else bin_pairs<int32_t><<<1, 1024, 0, stream>>>(static_cast<const int32_t*>(ids), (int)pairs, table, stride, experts, tr, indices, tiles, meta);
   }
   if (tokens) {
     const bool nv = kind == NVFP4;
@@ -275,33 +300,93 @@ WGN_API int wgn_moe_prefill(void* out, int out_float, const void* x, const void*
     auto* xq = reinterpret_cast<uint8_t*>(w + l.xq), *xs = reinterpret_cast<uint8_t*>(w + l.xs), *hq = reinterpret_cast<uint8_t*>(w + l.hq), *hs = reinterpret_cast<uint8_t*>(w + l.hs);
     float* xop = nv ? reinterpret_cast<float*>(w + l.xo) : nullptr;
     float* hop = nv ? reinterpret_cast<float*>(w + l.ho) : nullptr;
-    quantize(kind, bx, tokens, (int)hidden, nullptr, xq, xs, xop, stream);
+    if (!prepared) quantize<PAIR>(kind, bx, tokens, (int)hidden, nullptr, xq, xs, xop, stream);
     const dim3 grid_gu((unsigned)max_tiles, (unsigned)((inter + 63) / 64));
     const int H = (int)hidden, I = (int)inter;
-    if (nv)
-      dispatch_gemm<NVFP4, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, xop, bh, nullptr, cap_gate, cap_up, H, I, 0);
+    if (nv || PAIR)
+      dispatch_gemm<NVFP4, true, PAIR>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs,
+                                      prepared ? prepared->codes : xq, prepared ? prepared->scales : xs, prepared ? prepared->outer : xop,
+                                      bh, nullptr, cap_gate, cap_up, H, I, 0);
     else
       dispatch_gemm<MXFP8, true>(tr, grid_gu, stream, table, stride, tiles, meta, sorted, (int)topk, probs, xq, xs, nullptr, bh, nullptr, cap_gate, cap_up, H, I, 0);
-    quantize(kind, bh, pairs, I, meta + 1, hq, hs, hop, stream);
+    quantize<PAIR>(kind, bh, pairs, I, meta + 1, hq, hs, hop, stream);
     for (int col = 0; col < H; col += (int)l.columns) {
       const int width = std::min((int)l.columns, H - col);
       const dim3 grid_dn((unsigned)max_tiles, (unsigned)((width + 127) / 128));
-      if (nv)
-        dispatch_gemm<NVFP4, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, hop, by, nullptr, 0.0f, 0.0f, I, width, col);
+      if (nv || PAIR)
+        dispatch_gemm<NVFP4, false, PAIR>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, hop, by, nullptr, 0.0f, 0.0f, I, width, col);
       else
         dispatch_gemm<MXFP8, false>(tr, grid_dn, stream, table, stride, tiles, meta, sorted, (int)topk, probs, hq, hs, nullptr, by, nullptr, 0.0f, 0.0f, I, width, 0);
       const int threads = std::min(512, (width / 8 + 31) / 32 * 32);
       if (ids_wide && out_float)
-        sum_slots<int64_t, float><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col);
+        sum_slots<int64_t, float, PAIR><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col, probs, add);
       else if (ids_wide)
-        sum_slots<int64_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col);
+        sum_slots<int64_t, __nv_bfloat16, PAIR><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int64_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col, probs);
       else if (out_float)
-        sum_slots<int32_t, float><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col);
+        sum_slots<int32_t, float, PAIR><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<float*>(out) + col, probs, add);
       else
-        sum_slots<int32_t, __nv_bfloat16><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col);
+        sum_slots<int32_t, __nv_bfloat16, PAIR><<<tokens, threads, 0, stream>>>(by, width, H, static_cast<const int32_t*>(ids), (int)topk, table, stride, experts, static_cast<__nv_bfloat16*>(out) + col, probs);
     }
   }
   return launched();
+}
+
+WGN_API int wgn_moe_prefill(void* out, int out_float, const void* x, const void* ids, int ids_wide, const float* probs, const int64_t* table, int experts, int stride,
+                            int kind, int64_t tokens, int64_t hidden, int64_t inter, int64_t topk, float cap_gate, float cap_up, int tile_rows, void* workspace,
+                            cudaStream_t stream) {
+  return routed_prefill<false>(out, out_float, x, ids, ids_wide, probs, table, experts, stride, kind, tokens, hidden, inter, topk, cap_gate, cap_up, tile_rows, workspace, stream);
+}
+
+// Tiled NVFP4 experts, high nibble first, SwiGLU7. Use separate entry points so callers cannot mix workspace sizes.
+WGN_API int64_t wgn_pair_workspace(int64_t tokens, int64_t topk, int experts) {
+  const int tr = inkling2_moe::default_tile_rows(tokens * topk, experts);
+  return moe_layout(inkling2_moe::NVFP4, tokens, 512, 2048, topk, experts, tr, 2).total;
+}
+
+WGN_API int wgn_pair_prefill(float* out, const __nv_bfloat16* x, const void* ids, int ids_wide, const float* probs, const int64_t* table, int experts,
+                             int64_t tokens, int64_t topk, void* workspace, cudaStream_t stream) {
+  return routed_prefill<true>(out, 1, x, ids, ids_wide, probs, table, experts, 6, inkling2_moe::NVFP4, tokens, 512, 2048, topk, 0.f, 0.f, 0, workspace, stream);
+}
+
+// Streamed SwiGLU7 batches. Pack the two terms in one launch for the bank and bin all
+// chunks in parallel. Each batch borrows its current weight addresses only until return.
+// The temporary GEMM scratch remains bounded by chunk, independently of the bank size.
+WGN_API int64_t wgn_pair_state(int64_t tokens, int64_t topk, int experts, int chunk) {
+  if (tokens <= 0 || topk <= 0 || topk > experts || experts > inkling2_moe::kMaxExperts ||
+      tokens > ((1LL << 30) - 1) / topk || chunk <= 0 || chunk > tokens) return WGN_ARGUMENT;
+  const int64_t chunks = (tokens + chunk - 1) / chunk;
+  return tokens * (512 + 64 + 4) + 4 * (tokens * topk + chunks * (experts + 1));
+}
+
+WGN_API int wgn_pair_batch(float* out, const __nv_bfloat16* x, const void* ids, int ids_wide, const float* probs,
+                           const int64_t* table, int experts, int64_t tokens, int64_t topk, int chunk, int add,
+                           uint8_t* state, void* workspace, cudaStream_t stream) {
+  using namespace inkling2_moe;
+  if (wgn_pair_state(tokens, topk, experts, chunk) < 0) return WGN_ARGUMENT;
+  const int chunks = (int)((tokens + chunk - 1) / chunk);
+  auto* codes = state;
+  auto* scales = codes + tokens * 512;
+  auto* outer = reinterpret_cast<float*>(scales + tokens * 64);
+  auto* sorted = reinterpret_cast<int*>(outer + tokens);
+  auto* offsets = sorted + tokens * topk;
+  if (!add) {
+    if (ids_wide)
+      bin_pairs<int64_t, true><<<chunks, 1024, 0, stream>>>(static_cast<const int64_t*>(ids), (int)(tokens * topk), nullptr, 0, experts, 0,
+                                                            sorted, nullptr, offsets, (int)(chunk * topk));
+    else
+      bin_pairs<int32_t, true><<<chunks, 1024, 0, stream>>>(static_cast<const int32_t*>(ids), (int)(tokens * topk), nullptr, 0, experts, 0,
+                                                            sorted, nullptr, offsets, (int)(chunk * topk));
+    quantize<true>(NVFP4, x, tokens, 512, nullptr, codes, scales, outer, stream);
+  }
+  for (int64_t start = 0, i = 0; start < tokens; start += chunk, ++i) {
+    const int64_t n = std::min<int64_t>(chunk, tokens - start);
+    const PairRows rows{sorted + start * topk, offsets + i * (experts + 1), codes + start * 512, scales + start * 64, outer + start};
+    const auto* chunk_ids = static_cast<const uint8_t*>(ids) + start * topk * (ids_wide ? 8 : 4);
+    int status = routed_prefill<true>(out + start * 512, 1, nullptr, chunk_ids, ids_wide, probs + start * topk,
+                                      table, experts, 6, NVFP4, n, 512, 2048, topk, 0.f, 0.f, 0, workspace, stream, &rows, add != 0);
+    if (status) return status;
+  }
+  return WGN_OK;
 }
 
 // quantize_rows: BF16 rows [rows, K] -> NVFP4 codes [rows, K / 2], scales [rows, scale stride], outer float32 [rows]; MXFP8 values [rows, K], scales.
@@ -327,5 +412,52 @@ WGN_API int wgn_relu2_decode(float* out, float* mid, float* parts, const void* x
     project<false><<<dim3(hidden / warps, slots), 32 * warps, 0, stream>>>(mid, static_cast<const int32_t*>(ids), probs, table, stride, experts, parts);
   }
   sum_slots<<<(hidden + 127) / 128, 128, 0, stream>>>(parts, out);
+  return launched();
+}
+
+// Unit input scale, high nibble first. Encode the signed remainder with sixteen times the scale resolution.
+namespace nvfp4_v2 {
+__global__ void __launch_bounds__(256, 4) quant_pair(int rows, int cols, int padded_rows, __nv_bfloat16 const* __restrict__ in, uint32_t* __restrict__ q0,
+                                                     uint8_t* __restrict__ s0, uint32_t* __restrict__ q1, uint8_t* __restrict__ s1) {
+  const int groups = cols / 8, tiles = cols / 64;
+  for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+      const int64_t idx = int64_t(r) * groups + g;
+      auto v = reinterpret_cast<Vec8<__nv_bfloat16> const*>(in)[idx];
+      float scale;
+      uint32_t main = quant8<__nv_bfloat16, true>(v, 1.f, r, g, tiles, s0, true, &scale);
+      q0[idx] = main;
+      float2 rem[4];
+      float amax = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 t = to_float2(v.elts[j]);
+        const __half2 h = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((main >> (j * 8)) & 255, __NV_E2M1));
+        float2 z = __half22float2(h);
+        rem[j] = float2{t.x - scale * z.y, t.y - scale * z.x};
+        amax = fmaxf(amax, fmaxf(fabsf(rem[j].x), fabsf(rem[j].y)));
+      }
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+      __nv_fp8_e4m3 sb = __nv_fp8_e4m3(amax * (16.f / 6.f));
+      float sf = float(sb);
+      if ((threadIdx.x & 1) == 0) s1[sf_offset(r, g / 2, tiles)] = sb.__x;
+      float inv = sf != 0.f ? 16.f * rcp_approx_ftz(sf) : 0.f;
+      uint32_t tail = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float2 f = {rem[j].y * inv, rem[j].x * inv};
+        tail |= uint32_t(__nv_cvt_float2_to_fp4x2(f, __NV_E2M1, cudaRoundNearest)) << (8 * j);
+      }
+      q1[idx] = tail;
+    }
+  }
+  zero_padding(rows, cols, padded_rows, s0);
+  zero_padding(rows, cols, padded_rows, s1);
+}
+}  // namespace nvfp4_v2
+WGN_API int wgn_pair(const __nv_bfloat16* x, int rows, int cols, uint32_t* q0, uint8_t* s0, uint32_t* q1, uint8_t* s1, cudaStream_t stream) {
+  if (cols % 256 || rows <= 0) return WGN_ARGUMENT;
+  int padded = (rows + 127) / 128 * 128;
+  nvfp4_v2::quant_pair<<<std::min(padded, sm_count() * 6), 256, 0, stream>>>(rows, cols, padded, x, q0, s0, q1, s1);
   return launched();
 }

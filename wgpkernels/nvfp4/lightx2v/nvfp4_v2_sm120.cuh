@@ -56,7 +56,7 @@ __device__ __forceinline__ float sf_scale_of(float const* global_scale, bool inv
 // 8 values of a row (the half of a 16-value block held by this thread, the other half by the lane next to it: every lane of the warp calls it
 // together) to their 4 packed E2M1 bytes; the even lane writes the block's E4M3 scale (with store: lanes past a row's end store nothing).
 template <class T, bool HI_FIRST>
-__device__ __forceinline__ uint32_t quant8(Vec8<T> v, float sf_scale, int row, int g, int k_tiles, uint8_t* __restrict__ sf, bool store = true) {
+__device__ __forceinline__ uint32_t quant8(Vec8<T> v, float sf_scale, int row, int g, int k_tiles, uint8_t* __restrict__ sf, bool store = true, float* decode_scale = nullptr) {
   auto local_max = __habs2(v.elts[0]);
 #pragma unroll
   for (int i = 1; i < 4; i++) local_max = __hmax2(local_max, __habs2(v.elts[i]));
@@ -65,6 +65,7 @@ __device__ __forceinline__ uint32_t quant8(Vec8<T> v, float sf_scale, int row, i
   float sf_value = sf_scale * (vec_max * 0.16666666666666666f);
   __nv_fp8_e4m3 sf8 = __nv_fp8_e4m3(sf_value);
   sf_value = static_cast<float>(sf8);
+  if (decode_scale) *decode_scale = sf_value;
   const float out_scale = sf_value != 0 ? sf_scale * rcp_approx_ftz(sf_value) : 0.0f;
   if (store && (threadIdx.x & 1) == 0) sf[sf_offset(row, g / 2, k_tiles)] = sf8.__x;
   uint32_t packed = 0;
@@ -142,6 +143,16 @@ struct ThreadState {
 thread_local ThreadState thread_state;
 
 __device__ __constant__ float v2_zero_device;
+__device__ __constant__ float v2_one_device = 1.0f;
+
+inline float const* device_one() {
+  static float* ptr = [] {
+    float* p = nullptr;
+    cudaGetSymbolAddress(reinterpret_cast<void**>(&p), v2_one_device);
+    return p;
+  }();
+  return ptr;
+}
 
 inline float const* device_zero() {
   static float* ptr = [] {
