@@ -20,7 +20,7 @@ Group-quantized weights (one FP32 scale per output channel and 128-element block
 'exact' paths: each block's exact INT32 sums are promoted with their weight scales into FP32 accumulators.
 
 W4 weights (W4Weight: 4-bit indices into 16 levels with an E4M3 scale per output channel and 16 inputs, decoded to exact INT8 values
-inside the GEMM, so they read half the bytes and need no INT8 copy) run the 'block' and 'exact' paths, with the per-channel FP32 scales.
+in packed tiles or once per long prefill in bounded temporary storage) run the 'block' and 'exact' paths, with the per-channel FP32 scales.
 
 Fusions (every path): an input operation applied in FP32 where the activation is quantized or rotated, never stored ('rms_norm': RMSNorm
 with an optional weight; 'swiglu': silu(gate) * value of rows [gate | value]; 'gelu': GELU, tanh approximation), and a residual epilogue
@@ -54,6 +54,7 @@ _COUNTERS = 1024  # split tiles never exceed the SM count (GEMM) or twice of it 
 HIP_ARCHS = ("gfx1200", "gfx1201")  # the AMD targets of the HIP library (RDNA4)
 _lib = None
 _weight_groups = False  # the library takes per-(n, k-block) weight scales (wq8_features bit 0)
+_expander = None
 _w4 = False  # the library takes W4 weights (wq8_features bit 2)
 _DTYPES = {torch.float16: 0, torch.bfloat16: 1, torch.float32: 2}
 _sms = {}
@@ -86,9 +87,10 @@ class W4Weight:
     dtype); codebook 16 FP32 levels, or None for the levels index - 8. Weight value: rint(codebook[index] * scale[n, k // 16]) clamped to
     [-127, 127], an exact INT8 value multiplied by the per-channel FP32 scales passed beside it as for INT8 weights. K a multiple of 64.
     Rows can be sliced (rows())."""
-    __slots__ = ("packed", "codes", "codebook")
+    __slots__ = ("packed", "codes", "codebook", "_expanded")
 
     def __init__(self, packed, codes, codebook=None):
+        self._expanded = None
         self.packed, self.codes = packed, codes.view(torch.uint8)
         self.codebook = _integer_levels(packed.device) if codebook is None else codebook.to(torch.float32)
 
@@ -105,7 +107,7 @@ class W4Weight:
 
 
 def load_library(path=None):
-    global _lib, _weight_groups, _w4
+    global _lib, _weight_groups, _w4, _expander
     lib = ctypes.CDLL(str(Path(path or default_library_path()).resolve()))
     if lib.wq8_abi() != 11:
         raise RuntimeError("INT8 GEMM library ABI mismatch; rebuild it")
@@ -127,6 +129,16 @@ def load_library(path=None):
     lib.wq8_small_workspace.restype = None
     lib.wq8_gemv_lines.argtypes = [p, i64, p, p, p, p, p, p, i, i, i, i, p]
     lib.wq8_rotate_groups.argtypes = [p, p, i, i, i64, i, i, p]
+    _expander = lib if hasattr(lib, "wq8_expand_w4") else None
+    if _expander is None and _w4 and torch.version.hip is None:
+        companion = Path(__file__).with_name("wgp_w4.dll" if os.name == "nt" else "libwgp_w4.so")
+        if companion.is_file():
+            try:
+                _expander = ctypes.CDLL(str(companion))
+            except OSError:
+                pass
+    if _expander is not None:
+        _expander.wq8_expand_w4.argtypes = [p] * 8 + [i, i, i, i, p]
     if hasattr(lib, "wq8_gemm_w4"):  # 1.8.0 and later, CUDA builds
         lib.wq8_gemm_w4.argtypes = [p, p, p, p, p, p, p, p, p, p, p, i, i, i, i, i, i, i, p, p, p]
     if hasattr(lib, "wq8_gemm_segments"):  # CUDA builds
@@ -373,12 +385,55 @@ def _weight_scale_groups(sb):
     return True
 
 
+def _expand_prefill(b, rows):
+    # Bound disposable scratch even for very wide layers. Never persist an expanded
+    # matrix on the checkpoint object. Short inputs keep the packed kernel.
+    return (_expander is not None and rows >= 1536 and b.shape.numel() <= (192 << 20) and b.shape[1] % 64 == 0
+            and b.packed.is_contiguous() and b.codes.is_contiguous() and b.codebook.is_contiguous()
+            and b.packed.data_ptr() % 8 == 0)
+
+
+def expand_w4(weight):
+    """Expand a contiguous codebook matrix to exact INT8 values on the current stream."""
+    n, k = weight.shape
+    packed, codes, table = weight.packed, weight.codes, weight.codebook
+    if not (packed.is_cuda and packed.element_size() == 1 and packed.ndim == 2 and k % 64 == 0
+            and packed.data_ptr() % 8 == 0 and codes.shape == (n, k // 16)
+            and table.dtype == torch.float32 and table.numel() == 16
+            and all(a.is_contiguous() and a.device == packed.device for a in (packed, codes, table))):
+        raise ValueError("Invalid packed W4 matrix")
+    lut = packed.new_empty(4096, dtype=torch.uint8)
+    out = packed.new_empty((n, k), dtype=torch.int8)
+    _check(_expander.wq8_expand_w4(packed.data_ptr(), codes.data_ptr(), table.data_ptr(), lut.data_ptr(), out.data_ptr(),
+                              None, None, None, 0, 1, n, k, _stream(weight.device)))
+    return out
+
+
+def expand_w4_experts(pointers, order, table, field, n, k):
+    """MMGP six-pointer rows, [indices, scale codes, channel scales] for each projection."""
+    if _expander is None:
+        return None
+    if not (pointers.is_cuda and pointers.ndim == 2 and pointers.shape[1] == 6 and order.ndim == 1
+            and order.dtype == pointers.dtype == torch.int64 and table.numel() == 16 and table.dtype == torch.float32
+            and all(a.device == pointers.device and a.is_contiguous() for a in (pointers, order, table))):
+        return None
+    lut = table.new_empty(4096, dtype=torch.uint8)
+    out = table.new_empty((len(order), n, k), dtype=torch.int8)
+    channels = table.new_empty((len(order), n))
+    _check(_expander.wq8_expand_w4(None, None, table.data_ptr(), lut.data_ptr(), out.data_ptr(), pointers.data_ptr(), order.data_ptr(),
+                              channels.data_ptr(), field, len(order), n, k, _stream(pointers.device)))
+    return out, channels
+
+
 def gemm(a, a_lo, sa, b, sb, bias, out_dtype, split=None, variant=None, out=None, mode=None, residual=None, residual_scale=None):
     """mode: 'row' (sa per row), 'exact' (a_lo residual) or 'block' (sa per row and 128-element block); inferred when omitted. sb: per
     output channel (N), or per channel and 128-element block of K (N, ceil(K / 128)) with the 'exact' and 'block' modes (variants 12-14).
     residual (M, N) and residual_scale (N) in out_dtype: Y = residual + residual_scale * (A @ B.T + bias); out may be the residual."""
     m, k = a.shape
     n = b.shape[0]
+    # Long block-quantized prefills reuse the same weights across many token tiles.
+    # Preserve the selected variant, split-K reduction, bias and residual epilogue.
+    expand = isinstance(b, W4Weight) and a_lo is None and (b._expanded is not None or _expand_prefill(b, m))
     sms = _sm_count(a.device)
     y = torch.empty((m, n), dtype=out_dtype, device=a.device) if out is None else out
     if variant is None and split is None:
@@ -399,6 +454,8 @@ def gemm(a, a_lo, sa, b, sb, bias, out_dtype, split=None, variant=None, out=None
     slots = torch.empty(slot_bytes, dtype=torch.uint8, device=a.device) if slot_bytes else None
     stream = _stream(a.device)
     counters = _zeroed_counters(a.device, counter_bytes, stream).data_ptr() if counter_bytes else None
+    if expand:
+        b = b._expanded if b._expanded is not None else expand_w4(b)
     if isinstance(b, W4Weight):
         _check(_lib.wq8_gemm_w4(a.data_ptr(), _ptr(a_lo), sa.data_ptr(), b.packed.data_ptr(), b.codes.data_ptr(), b.codebook.data_ptr(), sb.data_ptr(),
                                 _ptr(bias), _ptr(residual), _ptr(residual_scale), y.data_ptr(), m, n, k, _DTYPES[out_dtype], variant, sms, split,
@@ -518,6 +575,11 @@ def _gemm_path(x, weight, scale, bias, group, mode, act=None, act_weight=None, e
     out = torch.empty((m, weight.shape[0]), dtype=x.dtype, device=x.device) if out is None else out
     row_bytes = (2 * k if mode == 'exact' else k) + 4 * (-(-k // 128) if mode == 'block' else 1)
     rows = max(128, SCRATCH_BYTES // row_bytes // 128 * 128)
+    if mode == 'block' and isinstance(weight, W4Weight) and m > rows and _expand_prefill(weight, m):
+        # The temporary wrapper preserves the packed variant, tuning key and split-K
+        # order while reusing one decode across all activation chunks in this call.
+        weight = W4Weight(weight.packed, weight.codes, weight.codebook)
+        weight._expanded = expand_w4(weight)
     for start in range(0, m, rows):
         stop = min(start + rows, m)
         prepared = prepare(x[start:stop], group, mode, act, act_weight, eps)

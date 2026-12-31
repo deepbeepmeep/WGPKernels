@@ -16,13 +16,13 @@ PACKAGE = Path(__file__).resolve().parent
 # SASS for every listed architecture plus PTX for the newest, so later GPUs JIT once. Turing (sm_75) runs the INT8 kernels with synchronous copies and m8n8k16 MMAs,
 # and the FP8 kernels on E4M3 decoded to FP16 (E4M3 tensor cores from sm_89); the activation / convolution, VSA attention and experts libraries need SM80.
 DEFAULT_ARCHS = "all"
-MIN_ARCH = {"int4": 75, "int8": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80, "fp8rows": 120, "moe": 89, "nvfp4": 120}  # fp8rows: its E4M3 conversions and launch choices were written on RTX 50; moe: its E4M3 scale conversions
+MIN_ARCH = {"int4": 75, "int8": 75, "w4": 75, "qtip": 75, "ops": 80, "attn": 80, "fp8": 75, "experts": 80, "fp8rows": 120, "moe": 89, "nvfp4": 120}  # fp8rows: its E4M3 conversions and launch choices were written on RTX 50; moe: its E4M3 scale conversions
 FEATURE_ARCHS = {"moe": (100, 120, 121), "nvfp4": (120, 121)}  # images built for the architecture-specific feature set (sm_120a ...), which run on that architecture only: moe's E2M1 conversions
 IMAGE_ONLY = {"nvfp4"}  # no PTX for later GPUs: nvfp4 is made of architecture-specific code (E2M1 conversions, block-scaled MMA) for sm_120a / sm_121a only
 LINK = {"nvfp4": ["-lcublasLt"]}  # nvfp4's GEMM: cuBLASLt's block-scaled matmul, the library PyTorch loads
 DEFAULT_HIP_ARCHS = "gfx1200,gfx1201"  # RDNA4: the AMD targets need rocWMMA's gfx12 WMMA
 # library name -> CUDA source, relative to the package
-LIBRARIES = {"int4": "int4/int4_gemm.cu", "int8": "int8/int8_gemm.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu", "fp8rows": "fp8rows/fp8_rows.cu", "moe": "moe/moe.cu", "nvfp4": "nvfp4/nvfp4.cu"}
+LIBRARIES = {"int4": "int4/int4_gemm.cu", "int8": "int8/int8_gemm.cu", "w4": "int8/w4.cu", "qtip": "qtip/qtip.cu", "ops": "ops/ops.cu", "attn": "attn/attn.cu", "fp8": "fp8/fp8_gemm.cu", "experts": "experts/experts.cu", "fp8rows": "fp8rows/fp8_rows.cu", "moe": "moe/moe.cu", "nvfp4": "nvfp4/nvfp4.cu"}
 
 
 def library_file(name):
@@ -136,7 +136,7 @@ def build_hip(name="int8", archs=DEFAULT_HIP_ARCHS, output=None, rocm=None, verb
         raise ValueError("The ops library uses NVIDIA WMMA; use the independent Triton/PyTorch operations on HIP")
     if name == "attn":
         raise ValueError("The VSA attention library is CUDA-only (SageAttention-derived PTX); WanGP falls back to its Triton path on HIP")
-    if name in ("int4", "experts", "fp8rows", "moe", "nvfp4"):
+    if name in ("int4", "w4", "qtip", "experts", "fp8rows", "moe", "nvfp4"):
         raise ValueError(f"The {name} library has no HIP build")
     rocm = Path(rocm)
     target = Path(output or library_file(name)).resolve()

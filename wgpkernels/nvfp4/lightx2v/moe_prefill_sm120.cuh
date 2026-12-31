@@ -98,7 +98,9 @@ __device__ __forceinline__ void load_bf16x16(const __nv_bfloat16* p, float (&v)[
 // ---- NVFP4 "fouroversix_mae" rows: one thread per block of 16 values ---------------------------------------------------------------
 // codes: [rows, K / 2] (even column in the low nibble), scales: [rows, scale_stride] E4M3 bytes, outer: [rows] float32 (amax / 1536).
 // n_rows (device, may be null): rows past it are not quantized (the rows of the pairs actually routed). PER: blocks per thread, at least K / 16 / 128.
-template <int PER, bool PAIR>
+// TILED selects high-first codes, tiled scales, gate/up row order and SwiGLU7.
+// PAIR independently selects residual quantization and the second MMA.
+template <int PER, bool PAIR, bool TILED = PAIR>
 __global__ void __launch_bounds__(128) quant_nvfp4_rows(const __nv_bfloat16* __restrict__ x, int K, const int* __restrict__ n_rows, uint8_t* __restrict__ codes,
                                                          uint8_t* __restrict__ scales, int scale_stride, float* __restrict__ outer) {
   const int NB = K / 16;
@@ -146,13 +148,30 @@ __global__ void __launch_bounds__(128) quant_nvfp4_rows(const __nv_bfloat16* __r
         const float inv = fminf(__frcp_rn(__fmul_rn(s, decoder)), FLT_MAX);
         float err[16], residual[16];
         uint64_t packed = 0;
+        if constexpr (TILED) {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-          uint32_t c;
-          const float q = e2m1_round(__fmul_rn(v[p][j], inv), c);
-          packed |= (uint64_t)c << (4 * (PAIR ? (j ^ 1) : j));
-          residual[j] = __fsub_rn(v[p][j], __fmul_rn(__fmul_rn(q, s), out_scale));
-          err[j] = fabsf(residual[j]);
+          for (int j = 0; j < 16; j += 2) {
+            // Native E2M1x2 RNE. Keep float inputs (half would double round near a midpoint)
+            // and the original FP32 residual and pairwise error reduction.
+            const float2 f = {__fmul_rn(v[p][j], inv), __fmul_rn(v[p][j + 1], inv)};
+            const uint32_t byte = __nv_cvt_float2_to_fp4x2(f, __NV_E2M1, cudaRoundNearest);
+            const float2 q = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)));
+            const uint32_t bits = (byte >> 4) | ((byte & 15u) << 4);
+            packed |= (uint64_t)bits << (4 * j);
+            residual[j] = __fsub_rn(v[p][j], __fmul_rn(__fmul_rn(q.x, s), out_scale));
+            residual[j + 1] = __fsub_rn(v[p][j + 1], __fmul_rn(__fmul_rn(q.y, s), out_scale));
+            err[j] = fabsf(residual[j]);
+            err[j + 1] = fabsf(residual[j + 1]);
+          }
+        } else {
+#pragma unroll
+          for (int j = 0; j < 16; ++j) {
+            uint32_t c;
+            const float q = e2m1_round(__fmul_rn(v[p][j], inv), c);
+            packed |= (uint64_t)c << (4 * j);
+            residual[j] = __fsub_rn(v[p][j], __fmul_rn(__fmul_rn(q, s), out_scale));
+            err[j] = fabsf(residual[j]);
+          }
         }
 #pragma unroll
         for (int width = 8; width >= 1; width >>= 1)  // the pairwise order of the reference: (e0 + e1) + (e2 + e3) ...
@@ -307,6 +326,76 @@ __global__ void __launch_bounds__(1024) bin_pairs(const Id* __restrict__ ids, in
   }
 }
 
+// Stable routing for long tiled passes. Each block ranks 1024 pairs locally, then a
+// prefix per expert gives its global destination. Borrow the unused intermediate
+// before gate/up. No extra storage survives a call or a streamed weight batch.
+template <typename Id>
+__global__ void __launch_bounds__(1024) local_ranks(const Id* ids, int pairs, int experts, int* counts, int* ranks) {
+  __shared__ int by_warp[32][kMaxExperts];
+  const int t = threadIdx.x, p = blockIdx.x * 1024 + t;
+  const int64_t id = p < pairs ? ids[p] : -1;
+  const int e = (id >= 0 && id < experts) ? int(id) : -1;
+  for (int i = t; i < 32 * kMaxExperts; i += 1024) by_warp[i / kMaxExperts][i % kMaxExperts] = 0;
+  __syncthreads();
+  const unsigned same = __match_any_sync(0xffffffffu, e);
+  const int rank = __popc(same & ((1u << (t & 31)) - 1));
+  if (e >= 0 && !rank) by_warp[t >> 5][e] = __popc(same);
+  __syncthreads();
+  if (t < experts) {
+    int pos = 0;
+#pragma unroll
+    for (int w = 0; w < 32; ++w) {
+      const int n = by_warp[w][t];
+      by_warp[w][t] = pos;
+      pos += n;
+    }
+    counts[blockIdx.x * experts + t] = pos;
+  }
+  __syncthreads();
+  if (p < pairs) ranks[p] = e < 0 ? -1 : (by_warp[t >> 5][e] + rank) * kMaxExperts + e;
+}
+
+__global__ void expert_prefix(int* counts, int blocks, int experts, int* offsets) {
+  __shared__ int sums[kMaxExperts];
+  const int e = threadIdx.x;
+  int end = 0;
+  if (e < experts) {
+    for (int b = 0; b < blocks; ++b) {
+      const int i = b * experts + e, c = counts[i];
+      counts[i] = end;
+      end += c;
+    }
+  }
+  sums[e] = end;
+  for (int step = 1; step < experts; step *= 2) {
+    __syncthreads();
+    const int before = e >= step ? sums[e - step] : 0;
+    __syncthreads();
+    end += before;
+    sums[e] = end;
+  }
+  if (e < experts) offsets[e + 1] = end;
+  if (!e) offsets[0] = 0;
+}
+
+__global__ void place_pairs(const int* ranks, const int* counts, int pairs, int experts, const int* offsets, int* sorted) {
+  const int p = blockIdx.x * 256 + threadIdx.x;
+  if (p >= pairs) return;
+  const int rank = ranks[p];
+  if (rank < 0) return;
+  const int e = rank % kMaxExperts;
+  sorted[offsets[e] + counts[(p / 1024) * experts + e] + rank / kMaxExperts] = p;
+}
+
+inline void parallel_bins(const void* ids, bool wide, int pairs, int experts, int* sorted, int* offsets, int* scratch, cudaStream_t stream) {
+  const int blocks = (pairs + 1023) / 1024;
+  int* counts = scratch + pairs;
+  if (wide) local_ranks<<<blocks, 1024, 0, stream>>>(static_cast<const int64_t*>(ids), pairs, experts, counts, scratch);
+  else local_ranks<<<blocks, 1024, 0, stream>>>(static_cast<const int32_t*>(ids), pairs, experts, counts, scratch);
+  expert_prefix<<<1, kMaxExperts, 0, stream>>>(counts, blocks, experts, offsets);
+  place_pairs<<<(pairs + 255) / 256, 256, 0, stream>>>(scratch, counts, pairs, experts, offsets, sorted);
+}
+
 // Only the pointer table changes between streamed batches. Compact the live experts' tile
 // descriptors, keeping their pair indices in the original sorted array. One block per chunk.
 __global__ void select_tiles(const int* offsets, const int64_t* table, int stride, int experts,
@@ -375,17 +464,18 @@ __device__ __forceinline__ float softcap(float x, float cap) { return cap > 0.0f
 // A CTA computes 128 weight rows of one expert for a tile of up to TR pairs routed to it: 8 warps, N_WN of them across the pairs (16
 // each), N_WF across the rows. K advances by k-steps of 32 bytes per row (64 E2M1 or 32 E4M3 values), KS k-steps per pipeline stage, the
 // block scales of these k-steps with them (an E4M3 word per NVFP4 k-step, a UE8M0 byte per MXFP8 k-step); the last stage may be partial.
-template <int KIND>
+template <int KIND, bool TILED, bool PAIR>
 struct Stage {
-  static constexpr int KS = KIND == NVFP4 ? 3 : 4;      // k-steps per stage: 96 / 128 bytes of a row
-  static constexpr int STRIDE = 32 * KS + 16;           // shared row stride of the values (112 / 144 B: ldmatrix rows on distinct banks)
-  static constexpr int WORDS = KIND == NVFP4 ? KS : 1;  // scale words per row and stage (odd strides: the rows of a fragment on distinct banks)
+  static constexpr int KS = TILED ? 2 : (KIND == NVFP4 ? 3 : 4);  // 64, 96 or 128 bytes per row
+  static constexpr int STRIDE = 32 * KS + (TILED ? 0 : 16);        // tiled rows use XOR addressing instead of padding
+  static constexpr int WORDS = KIND == NVFP4 ? KS : 1;
+  static constexpr int DEPTH = TILED && PAIR ? 2 : 3;
 };
-constexpr int kStages = 3;  // pipeline depth
 
-template <int KIND, int TR, bool PAIR>
+template <int KIND, int TR, bool PAIR, bool TILED>
 constexpr int smem_bytes() {
-  using G = Stage<KIND>;
+  using G = Stage<KIND, TILED, PAIR>;
+  constexpr int kStages = G::DEPTH;
   return kStages * (128 + (PAIR ? 2 : 1) * TR) * (G::STRIDE + 4 * G::WORDS) + TR * 16;
 }
 
@@ -393,13 +483,17 @@ constexpr int smem_bytes() {
 // (K = intermediate), writes a stripe of y (BF16 [pairs, N] starting at hidden column col) by pair. The rows of a last block past N are read from the expert's first rows,
 // computed, never stored. raw (debug, may be null): the float32 sums before their BF16 rounding (GU [places, 2 * N] gate / up interleaved as
 // the weight rows, DN [pairs, N]).
-template <int KIND, bool GU, int TR, bool PAIR = false>
+template <int KIND, bool GU, int TR, bool PAIR = false, bool TILED = PAIR>
 __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ table, int stride, const int4* __restrict__ tiles, const int* __restrict__ meta,
                                                     const int* __restrict__ sorted, int topk, const float* __restrict__ probs, const uint8_t* __restrict__ act,
                                                     const uint8_t* __restrict__ act_scales, const float* __restrict__ act_outer, __nv_bfloat16* __restrict__ out,
-                                                    float* __restrict__ raw, float cap_gate, float cap_up, int K, int N, int col) {
+                                                    float* __restrict__ raw, float cap_gate, float cap_up, int width, int N, int col) {
 #if defined(INK_BLOCK_SCALED)
-  using G = Stage<KIND>;
+  // The tiled ABI fixes both reductions. Two MMA steps make a complete
+  // 64-byte span with no partial stage, including the last iteration.
+  const int K = TILED ? (GU ? 512 : 2048) : width;
+  using G = Stage<KIND, TILED, PAIR>;
+  constexpr int kStages = G::DEPTH;
   constexpr int TERMS = PAIR ? 2 : 1;
   constexpr int KS = G::KS, STRIDE = G::STRIDE, WORDS = G::WORDS;
   constexpr int N_WN = TR / 16, N_WF = 8 / N_WN, W_PER_WF = 128 / N_WF, NI = W_PER_WF / 16;
@@ -415,9 +509,13 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
   float* s_gamma = reinterpret_cast<float*>(s_dst + TR);
   float* s_outer = s_gamma + TR;
 
-  if ((int)blockIdx.x >= meta[0]) return;
-  const int4 tile = tiles[blockIdx.x];
-  const int expert = tile.x, first = tile.y, nrows = tile.z, fb = blockIdx.y;
+  // Keep the down projection's activation tile in cache across the four output slices.
+  const int job = blockIdx.y * gridDim.x + blockIdx.x;
+  const int tile_id = TILED && !GU ? job / gridDim.y : blockIdx.x;
+  if (tile_id >= meta[0]) return;
+  const int4 tile = tiles[tile_id];
+  const int expert = tile.x, first = tile.y, nrows = tile.z;
+  const int fb = TILED && !GU ? job % gridDim.y : blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wf = warp / N_WN, wn = warp % N_WN, nb0 = 16 * wn;
   const int g = lane >> 2, tig = lane & 3, lm = lane >> 3, l8 = lane & 7, tidx_a = g + (tig & 1) * 8;
   const int64_t* entry = table + (int64_t)expert * stride;
@@ -426,10 +524,10 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
 
   if (tid < TR) {
     const int r = tid < nrows ? tid : 0;  // columns past the tile read its first row: computed, never stored
-    const int place = first + r, pair = sorted[place + (PAIR ? tile.w : 0)];
+    const int place = first + r, pair = sorted[place + (TILED ? tile.w : 0)];
     s_src[tid] = GU ? pair / topk : place;
     s_dst[tid] = GU ? place : pair;
-    if constexpr (!PAIR) s_gamma[tid] = probs[pair];
+    if constexpr (!TILED) s_gamma[tid] = probs[pair];
     s_outer[tid] = KIND == NVFP4 ? act_outer[s_src[tid]] : 1.0f;
   }
   __syncthreads();
@@ -438,7 +536,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
   auto weight_row = [&](int ur) -> int {
     if constexpr (GU) {
       const int o = fb * 64 + 8 * (ur >> 4) + (ur & 7);
-      if constexpr (PAIR) return o < N ? o + N * ((ur >> 3) & 1) : 0;  // [all gates | all up]
+      if constexpr (TILED) return o < N ? o + N * ((ur >> 3) & 1) : 0;  // [all gates | all up]
       return o < N ? 2 * o + ((ur >> 3) & 1) : 0;
     } else {
       return fb * 128 + ur < N ? fb * 128 + ur : 0;
@@ -446,13 +544,18 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
   };
   // the 16-byte chunks of a stage: 2 * KS per row, the weights' spread over the 256 threads, the activations' likewise
   constexpr int CHUNKS = 2 * KS, WCH = 128 * CHUNKS / 256, ACH = (TR * CHUNKS + 255) / 256;
+  // XOR the second and third row bits into the 16-byte column index:
+  // distinct banks for eight ldmatrix rows without per-row padding.
+  auto smem_offset = [](int row, int part) {
+    return row * STRIDE + 16 * (TILED ? part ^ ((row >> 1) & 3) : part);
+  };
   const uint8_t* wsrc[WCH];
   int wdst[WCH], wks[WCH];
 #pragma unroll
   for (int j = 0; j < WCH; ++j) {
     const int c = tid + 256 * j, r = c / CHUNKS, part = c % CHUNKS;
     wsrc[j] = weights + (int64_t)weight_row(r) * row_bytes + 16 * part;
-    wdst[j] = r * STRIDE + 16 * part;
+    wdst[j] = smem_offset(r, part);
     wks[j] = part >> 1;
   }
   const uint8_t* asrc[ACH];
@@ -461,7 +564,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
   for (int j = 0; j < ACH; ++j) {
     const int c = tid + 256 * j, r = c / CHUNKS, part = c % CHUNKS;
     asrc[j] = c < TR * CHUNKS ? act + (int64_t)s_src[r] * TERMS * row_bytes + 16 * part : nullptr;
-    adst[j] = r * STRIDE + 16 * part;
+    adst[j] = smem_offset(r, part);
     aks[j] = part >> 1;
   }
 
@@ -481,7 +584,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
       const int r = c / WORDS, w = c % WORDS;
       if (w < words) {
         const int wr = weight_row(r);
-        const int64_t offset = PAIR ? (int64_t)(wr / 128) * 128 * scale_bytes + 512 * (word0 + w) + 16 * (wr % 32) + 4 * ((wr / 32) % 4)
+        const int64_t offset = TILED ? (int64_t)(wr / 128) * 128 * scale_bytes + 512 * (word0 + w) + 16 * (wr % 32) + 4 * ((wr / 32) % 4)
                                     : (int64_t)wr * scale_bytes + 4 * (word0 + w);
         cp4(s_ws + (buf * 128 + r) * WORDS + w, wscales + offset);
       }
@@ -509,8 +612,8 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
 #pragma unroll
       for (int j = 0; j < 4; ++j) acc[i][n][j] = 0.0f;
   const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
-  const int a_off = (W_PER_WF * wf + 8 * (lm & 1) + l8) * STRIDE + 16 * (lm >> 1);
-  const int b_off = (nb0 + 8 * (lm >> 1) + l8) * STRIDE + 16 * (lm & 1);
+  const int a_off = smem_offset(W_PER_WF * wf + 8 * (lm & 1) + l8, lm >> 1);
+  const int b_off = smem_offset(nb0 + 8 * (lm >> 1) + l8, lm & 1);
 
   for (int it = 0; it < nst; ++it) {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(kStages - 2));
@@ -522,14 +625,14 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
     const uint8_t* sa = s_a + buf * TERMS * TR * STRIDE;
     const uint32_t* sws = s_ws + buf * 128 * WORDS;
     const uint32_t* sas = s_as + buf * TERMS * TR * WORDS;
-    if (on0) {
+    if (TILED || on0) {
 #pragma unroll
       for (int ks = 0; ks < KS; ++ks) {
         if (ks >= left) break;
         uint32_t bq[4];
         [[maybe_unused]] uint32_t residual_q[4];
-        if constexpr (PAIR) ldsm4(residual_q, sa + TR * STRIDE + b_off + 32 * ks);
-        ldsm4(bq, sa + b_off + 32 * ks);
+        if constexpr (PAIR) ldsm4(residual_q, sa + TR * STRIDE + (TILED ? b_off ^ (32 * ks) : b_off + 32 * ks));
+        ldsm4(bq, sa + (TILED ? b_off ^ (32 * ks) : b_off + 32 * ks));
         uint32_t sfb0, sfb1;
         if constexpr (KIND == NVFP4) {
           sfb0 = sas[(nb0 + g) * WORDS + ks];
@@ -541,14 +644,14 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
 #pragma unroll
         for (int i = 0; i < NI; ++i) {
           uint32_t a[4];
-          ldsm4(a, sw + a_off + 16 * i * STRIDE + 32 * ks);
+          ldsm4(a, sw + (TILED ? a_off ^ (32 * ks) : a_off + 32 * ks) + 16 * i * STRIDE);
           const int ar = W_PER_WF * wf + 16 * i + tidx_a;
           const uint32_t sfa = KIND == NVFP4 ? sws[ar * WORDS + ks] : (sws[ar] >> (8 * ks)) & 0xFFu;
           mma<KIND>(acc[i][0], a, bq[0], bq[1], sfa, sfb0);
-          if (on1) mma<KIND>(acc[i][1], a, bq[2], bq[3], sfa, sfb1);
+          if (TILED || on1) mma<KIND>(acc[i][1], a, bq[2], bq[3], sfa, sfb1);
           if constexpr (PAIR) {
             mma<KIND>(acc[i][0], a, residual_q[0], residual_q[1], sfa, sas[(TR + nb0 + g) * WORDS + ks]);
-            if (on1) mma<KIND>(acc[i][1], a, residual_q[2], residual_q[3], sfa, sas[(TR + nb0 + 8 + g) * WORDS + ks]);
+            if (TILED || on1) mma<KIND>(acc[i][1], a, residual_q[2], residual_q[3], sfa, sas[(TR + nb0 + 8 + g) * WORDS + ks]);
           }
         }
       }
@@ -582,7 +685,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
             raw[place * 2 * N + 2 * o] = v0;
             raw[place * 2 * N + 2 * o + 1] = v1;
           }
-          if constexpr (PAIR) {  // SwiGLU7 on FP32 products. The routing weight applies after the down projection.
+          if constexpr (TILED) {  // SwiGLU7 on FP32 products. The routing weight applies after the down projection.
             const float g7 = fminf(7.0f, v0), u7 = fmaxf(-7.0f, fminf(7.0f, v1));
             out[place * N + o] = __float2bfloat16_rn(g7 * (1.f / (1.f + expf(-1.702f * g7))) * (u7 + 1.f));
           } else {
@@ -610,7 +713,7 @@ __global__ void __launch_bounds__(256) grouped_gemm(const int64_t* __restrict__ 
 }
 
 // ---- the sum of a token's expert outputs, float32 in slot order --------------------------------------------------------------------------
-template <typename Id, typename Out, bool PAIR>
+template <typename Id, typename Out, bool TILED>
 __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict__ y, int hidden, int out_stride, const Id* __restrict__ ids, int topk, const int64_t* __restrict__ table,
                                                   int stride, int experts, Out* __restrict__ out, const float* route, bool add = false) {
   const int64_t token = blockIdx.x;
@@ -619,7 +722,7 @@ __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict
     for (int slot = 0; slot < topk; ++slot) {
       const int64_t pair = token * topk + slot, e = (int64_t)ids[pair];
       if (e < 0 || e >= experts || table[e * stride] == 0 || table[e * stride + 1] == 0) continue;
-      const float prob = PAIR ? route[pair] : 1.0f;
+      const float prob = TILED ? route[pair] : 1.0f;
       const uint4 q = *reinterpret_cast<const uint4*>(y + pair * hidden + c);
       const uint32_t w[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
@@ -633,7 +736,7 @@ __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict
       if constexpr (sizeof(Out) == 4) {
         // Finish the slot sum before adding the previous batch, exactly as a separate FP32 add.
         auto& dst = out[token * out_stride + c + j];
-        dst = PAIR && add ? __fadd_rn(dst, total[j]) : total[j];
+        dst = TILED && add ? __fadd_rn(dst, total[j]) : total[j];
       } else
         out[token * out_stride + c + j] = __float2bfloat16_rn(total[j]);
     }
@@ -641,27 +744,27 @@ __global__ void __launch_bounds__(512) sum_slots(const __nv_bfloat16* __restrict
 }
 
 // ---- host ----------------------------------------------------------------------------------------------------------------------------------
-template <int KIND, bool GU, int TR, bool PAIR = false>
+template <int KIND, bool GU, int TR, bool PAIR = false, bool TILED = PAIR>
 void launch_gemm(dim3 grid, cudaStream_t stream, const int64_t* table, int stride, const int4* tiles, const int* meta, const int* sorted, int topk, const float* probs,
                  const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N, int col) {
-  constexpr int bytes = smem_bytes<KIND, TR, PAIR>();
+  constexpr int bytes = smem_bytes<KIND, TR, PAIR, TILED>();
   static const bool configured = [&] {
-    cudaFuncSetAttribute(grouped_gemm<KIND, GU, TR, PAIR>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    cudaFuncSetAttribute(grouped_gemm<KIND, GU, TR, PAIR, TILED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     return true;
   }();
   (void)configured;
-  grouped_gemm<KIND, GU, TR, PAIR><<<grid, 256, bytes, stream>>>(table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
+  grouped_gemm<KIND, GU, TR, PAIR, TILED><<<grid, 256, bytes, stream>>>(table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
 }
 
-template <int KIND, bool GU, bool PAIR = false>
+template <int KIND, bool GU, bool PAIR = false, bool TILED = PAIR>
 void dispatch_gemm(int tr, dim3 grid, cudaStream_t stream, const int64_t* table, int stride, const int4* tiles, const int* meta, const int* sorted, int topk, const float* probs,
                    const uint8_t* act, const uint8_t* act_scales, const float* act_outer, __nv_bfloat16* out, float* raw, float cap_gate, float cap_up, int K, int N, int col) {
   if (tr == 16)
-    launch_gemm<KIND, GU, 16, PAIR>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
+    launch_gemm<KIND, GU, 16, PAIR, TILED>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
   else if (tr == 32)
-    launch_gemm<KIND, GU, 32, PAIR>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
+    launch_gemm<KIND, GU, 32, PAIR, TILED>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
   else
-    launch_gemm<KIND, GU, 64, PAIR>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
+    launch_gemm<KIND, GU, 64, PAIR, TILED>(grid, stream, table, stride, tiles, meta, sorted, topk, probs, act, act_scales, act_outer, out, raw, cap_gate, cap_up, K, N, col);
 }
 
 int default_tile_rows(int64_t pairs, int experts) {
@@ -670,11 +773,11 @@ int default_tile_rows(int64_t pairs, int experts) {
 }
 static int scale_stride(int64_t K, int64_t kind) { return (int)((kind == NVFP4 ? K / 16 : K / 32) + 15) / 16 * 16; }
 
-template <bool PAIR = false>
+template <bool PAIR = false, bool TILED = PAIR>
 static void quantize(int64_t kind, const __nv_bfloat16* x, int64_t rows, int K, const int* n_rows, uint8_t* q, uint8_t* scales, float* outer, cudaStream_t stream) {
   if (kind == NVFP4) {
     const int per = (K / 16 + 127) / 128;  // blocks of 16 per thread, a power of two
-    auto* f = per <= 1 ? quant_nvfp4_rows<1, PAIR> : per <= 2 ? quant_nvfp4_rows<2, PAIR> : per <= 4 ? quant_nvfp4_rows<4, PAIR> : quant_nvfp4_rows<8, PAIR>;
+    auto* f = per <= 1 ? quant_nvfp4_rows<1, PAIR, TILED> : per <= 2 ? quant_nvfp4_rows<2, PAIR, TILED> : per <= 4 ? quant_nvfp4_rows<4, PAIR, TILED> : quant_nvfp4_rows<8, PAIR, TILED>;
     f<<<rows, 128, 0, stream>>>(x, K, n_rows, q, scales, scale_stride(K, kind), outer);
   } else {
     quant_mxfp8_rows<<<rows, 128, 0, stream>>>(x, K, n_rows, q, scales, scale_stride(K, kind));

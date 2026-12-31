@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - Apache License 2.0 (see LICENSE.txt)
-"""Opt-in two-term NVFP4 activations for uncalibrated tiled linears and tiled SwiGLU7 experts."""
+"""Two-term NVFP4 linears and one- or two-term tiled SwiGLU7 experts."""
 import ctypes
 from functools import lru_cache
 import os
@@ -33,6 +33,11 @@ def _ops():
         lib.wgn_pair_state.argtypes = [l, l, i, i]
         lib.wgn_pair_state.restype = l
         lib.wgn_pair_batch.argtypes = [p, p, p, i, p, p, i, l, l, i, i, p, p, p]
+    if all(hasattr(lib, "wgn_single_" + op) for op in ("workspace", "prefill", "state", "batch")):
+        for op in ("workspace", "prefill", "state", "batch"):
+            single = getattr(lib, "wgn_single_" + op)
+            pair = getattr(lib, "wgn_pair_" + op)
+            single.argtypes, single.restype = pair.argtypes, pair.restype
     return lib
 
 
@@ -43,6 +48,20 @@ def supported(device):
         return lib is not None and bool(lib.wgn_supported(device))
     except (OSError, AttributeError):
         return False
+
+
+def single_supported(device):
+    return supported(device) and hasattr(_ops(), "wgn_single_batch")
+
+
+@lru_cache(None)
+def _bank_ops(terms):
+    lib = _ops()
+    if terms == 2:
+        return lib.wgn_pair_workspace, lib.wgn_pair_prefill, getattr(lib, "wgn_pair_state", None), getattr(lib, "wgn_pair_batch", None)
+    if terms == 1 and hasattr(lib, "wgn_single_batch"):
+        return lib.wgn_single_workspace, lib.wgn_single_prefill, lib.wgn_single_state, lib.wgn_single_batch
+    raise ValueError("Unsupported SwiGLU7 term count or incompatible NVFP4 library")
 
 
 def quantize(x):
@@ -88,33 +107,34 @@ def _check_bank(x, ids, probs, table):
             and probs.dtype == torch.float32 and probs.shape == ids.shape == (tokens, topk) and 0 < topk <= experts <= 256
             and 0 < tokens * topk < 1 << 30 and stride == 6 and table.dtype == torch.int64
             and all(a.device == x.device and a.is_contiguous() for a in (x, ids, probs, table))):
-        raise ValueError("invalid two-term SwiGLU7 bank")
+        raise ValueError("invalid tiled SwiGLU7 bank")
     return tokens, topk, experts
 
 
-def swiglu7_prefill(x, ids, probs, table):
+def swiglu7_prefill(x, ids, probs, table, *, terms=2):
     """Tiled NVFP4 [gate | up] and down, hidden 512, intermediate 2048. Apply routing probabilities after down."""
     tokens, topk, experts = _check_bank(x, ids, probs, table)
-    size = _ops().wgn_pair_workspace(tokens, topk, experts)
+    workspace_size, prefill, _, _ = _bank_ops(terms)
+    size = workspace_size(tokens, topk, experts)
     workspace = torch.empty(size, dtype=torch.uint8, device=x.device)
     out = torch.empty_like(x, dtype=torch.float32)
-    _check(_ops().wgn_pair_prefill(out.data_ptr(), x.data_ptr(), ids.data_ptr(), ids.dtype == torch.int64, probs.data_ptr(),
-                                   table.data_ptr(), experts, tokens, topk, workspace.data_ptr(), _stream(x.device)))
+    _check(prefill(out.data_ptr(), x.data_ptr(), ids.data_ptr(), ids.dtype == torch.int64, probs.data_ptr(),
+                   table.data_ptr(), experts, tokens, topk, workspace.data_ptr(), _stream(x.device)))
     return out
 
 
 @lru_cache(128)
-def _batch_plan(tokens, topk, experts, limit):
+def _batch_plan(tokens, topk, experts, limit, terms=2):
     """Fit the bank state within the old scratch plus one disposable FP32 batch output."""
-    lib = _ops()
-    if not hasattr(lib, "wgn_pair_batch"):
+    workspace_size, _, state_size, batch = _bank_ops(terms)
+    if batch is None:
         return None
     def scratch(n):
-        return lib.wgn_pair_workspace(n, topk, experts)
+        return workspace_size(n, topk, experts)
     budget = scratch(limit) + limit * 512 * 4
     chunk = limit
     while chunk > 0:
-        state = lib.wgn_pair_state(tokens, topk, experts, chunk)
+        state = state_size(tokens, topk, experts, chunk)
         _check(min(0, state))
         # A partial last chunk can select a different GEMM tile size.
         work = max(scratch(chunk), scratch(tokens % chunk) if tokens % chunk else 0)
@@ -131,7 +151,8 @@ def _batch_plan(tokens, topk, experts, limit):
 class SwiGLU7Pass:
     """One bank on one stream. Keep only the input packing, routing and FP32 accumulator
     between batches. Pointer tables are borrowed for a single call, never cached."""
-    def __init__(self, x, ids, probs, table, plan):
+    def __init__(self, x, ids, probs, table, plan, terms=2):
+        self._batch = _bank_ops(terms)[3]
         self.x, self.ids, self.probs = x, ids, probs
         self.experts = table.shape[0]
         self.chunk, size, self.work = plan
@@ -142,18 +163,18 @@ class SwiGLU7Pass:
     def run(self, table):
         if not (table.shape == (self.experts, 6) and table.device == self.x.device
                 and table.dtype == torch.int64 and table.is_contiguous()):
-            raise ValueError("invalid two-term expert pointer table")
+            raise ValueError("invalid tiled expert pointer table")
         workspace = torch.empty(self.work, dtype=torch.uint8, device=self.x.device)
-        _check(_ops().wgn_pair_batch(self.out.data_ptr(), self.x.data_ptr(), self.ids.data_ptr(), self.ids.dtype == torch.int64,
-                                    self.probs.data_ptr(), table.data_ptr(), self.experts, len(self.x), self.ids.shape[1],
-                                    self.chunk, self.add, self.state.data_ptr(), workspace.data_ptr(), _stream(self.x.device)))
+        _check(self._batch(self.out.data_ptr(), self.x.data_ptr(), self.ids.data_ptr(), self.ids.dtype == torch.int64,
+                           self.probs.data_ptr(), table.data_ptr(), self.experts, len(self.x), self.ids.shape[1],
+                           self.chunk, self.add, self.state.data_ptr(), workspace.data_ptr(), _stream(self.x.device)))
         torch.autograd.graph.increment_version(self.out)
         self.add = True
         return self.out
 
 
-def swiglu7_pass(x, ids, probs, table, max_rows=None):
+def swiglu7_pass(x, ids, probs, table, max_rows=None, *, terms=2):
     """Prepare a streamed bank lazily on its first run. Older libraries use swiglu7_prefill."""
     tokens, topk, experts = _check_bank(x, ids, probs, table)
-    plan = _batch_plan(tokens, topk, experts, min(max_rows or tokens, tokens))
-    return SwiGLU7Pass(x, ids, probs, table, plan) if plan else None
+    plan = _batch_plan(tokens, topk, experts, min(max_rows or tokens, tokens), terms)
+    return SwiGLU7Pass(x, ids, probs, table, plan, terms) if plan else None

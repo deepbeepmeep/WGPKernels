@@ -142,23 +142,9 @@ DEVICE void mma_s8(int* c, const uint32_t* a, const uint32_t* b) {
 #endif
 }
 
-DEVICE uint32_t prmt(uint32_t a, uint32_t b, uint32_t select) {
-    uint32_t d;
-    asm("prmt.b32 %0, %1, %2, %3;\n" : "=r"(d) : "r"(a), "r"(b), "r"(select));
-    return d;
-}
-
-// Eight W4 weights (the index nibbles of a word, the first weight lowest) as eight INT8 bytes (first: weights 0-3), from the 16 INT8 levels of
-// their group (levels.x holds levels 0-3): byte permutes pick levels 0-7 and 8-15 by the low three index bits, and the sign-replicating
-// form of prmt turns each index's top bit into a byte mask (selectors 0xD9C8 / 0xFBEA: the sign bits of bytes 0 / 2 and 1 / 3 of the
-// word shifted by 4 and of the word).
-DEVICE void w4_decode8(uint32_t nibbles, uint4 levels, uint32_t& first, uint32_t& second) {
-    const uint32_t select = nibbles & 0x77777777u, select_high = select >> 16, shifted = nibbles << 4;
-    const uint32_t mask0 = prmt(shifted, nibbles, 0xD9C8u), mask1 = prmt(shifted, nibbles, 0xFBEAu);
-    first = (prmt(levels.z, levels.w, select) & mask0) | (prmt(levels.x, levels.y, select) & ~mask0);
-    second = (prmt(levels.z, levels.w, select_high) & mask1) | (prmt(levels.x, levels.y, select_high) & ~mask1);
-}
 #endif
+
+#include "w4.cu"
 
 // Block sums start at BLOCK_BIAS, the bits of 1.5 * 2^23: the exact INT32 additions of the MMAs (|block sum| <= 128 * 128 * 128 < 2^22)
 // leave the float 1.5 * 2^23 + sum, so a float subtraction recovers the sum exactly (no integer add, no slow I2F).
@@ -312,14 +298,6 @@ static thread_local Segments launch_segments = {};
 // value that the GEMM multiplies as it does the INT8 checkpoints' (with the per-channel scales sb).
 struct W4Ops { const uint8_t* codes; const float* codebook; };
 static thread_local W4Ops launch_w4 = {};
-
-// The INT8 value of a W4 level at E4M3 scale code `code`: rint(level * scale) clamped to [-127, 127], as the checkpoint format decodes it.
-DEVICE uint8_t w4_level(float level, int code) {
-    const int e = (code >> 3) & 15, mantissa = code & 7;
-    const float scale = ldexpf(e ? 1.f + mantissa * 0.125f : mantissa * 0.125f, e ? e - 7 : -6);
-    const float value = rintf(__fmul_rn(level, code & 0x80 ? -scale : scale));
-    return uint8_t(int8_t(fminf(fmaxf(value, -127.f), 127.f)));
-}
 
 // 1 / RMS of each row (RMSNorm rows longer than the register kernels hold): one CTA per row.
 template<class T, int ACT>

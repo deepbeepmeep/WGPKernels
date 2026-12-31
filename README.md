@@ -32,9 +32,13 @@ example Hunyuan's group-128 INT8 DiT), run the `exact` and `block` paths: each b
 4-bit weights (W4A8) are passed as `W4Weight(packed, codes, codebook)`: `packed` (N, K / 2) holds 4-bit indices into 16 levels (the even input in the
 low nibble), `codes` (N, K / 16) one E4M3 scale code per output channel and 16 inputs, `codebook` the 16 FP32 levels (`None`: the integers -8 to 7).
 Each weight is the INT8 value `rint(codebook[index] * scale)` clamped to [-127, 127], multiplied by the per-channel FP32 `scales` as INT8 weights
-are. The GEMM reads the 4-bit tiles (half the bytes of an INT8 checkpoint, no INT8 copy) and decodes them into INT8 tiles in shared memory, one tile
-ahead, between the tensor-core products of the current tile: its results are those of the INT8 GEMM on the decoded weights, bit for bit, in about
-1.2 to 1.3 times its time on an RTX 50XX. W4 weights run the `block` and `exact` paths (K a multiple of 64; no few-token path, segmented GEMM or row offsets);
+are. For block prefills of 1536 or more rows and matrices up to 192 MiB when decoded, the CUDA backend expands a matrix once
+for the activation chunks in that call. Short, wider and exact projections decode tiles in the GEMM. Both use the same rounding
+and per-channel scaling. The checkpoint remains packed and there is no persistent expanded cache.
+`expand_w4_experts` decodes a routed batch in the caller's order with its channel scales. All CUDA builds of the INT8 library include
+these operations. With an earlier W4-capable CUDA binary the optional `python -m wgpkernels.build --library w4` companion supplies
+them alongside the updated Python module. Without the extension dense layers keep using the packed GEMM and the expert helper returns
+`None` for the caller's fallback. W4 weights run the `block` and `exact` paths (K a multiple of 64; no few-token path, segmented GEMM or row offsets);
 `W4Weight.rows(start, stop)` gives a range of output channels, and `w4_supported()` tells whether the loaded library takes them.
 
 WanGP passes its `--verbose` level to WGPKernels at startup. At level 2 or higher, each new autotuning search
@@ -79,23 +83,23 @@ numerical precision, speed, memory usage and graph replay remain unvalidated, so
 
 ## Installation
 
-Choose the wheel for your platform and PyTorch build. Version 1.9.1 adds optional two-term NVFP4 activations and reusable expert bank state on CUDA 13.0.
+Choose the wheel for your platform and PyTorch build. Version 1.10.0 adds QTIP experts and new INT4 and W4A8 paths on CUDA. CUDA 13 also supports fast single-term NVFP4 experts.
 The CUDA 12.8 and ROCm 10 wheels retain their supported kernel families. If you have the separate INT4 preview installed, run
 `python -m pip uninstall wgpkernels-int4-preview` before installing the new wheel to avoid overlapping files.
 
 ```bash
 # Windows, PyTorch with CUDA 13 (e.g. PyTorch 2.10)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu130-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu130-py3-none-win_amd64.whl
 # Windows, PyTorch with CUDA 12.8 (e.g. PyTorch 2.7.1; no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu128-py3-none-win_amd64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu128-py3-none-win_amd64.whl
 # Linux, PyTorch with CUDA 13
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu130-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu130-py3-none-linux_x86_64.whl
 # Linux, PyTorch with CUDA 12.8 (no nvfp4 library)
-pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Bcu128-py3-none-linux_x86_64.whl
+pip install https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Bcu128-py3-none-linux_x86_64.whl
 # Windows, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Brocm100-py3-none-win_amd64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Brocm100-py3-none-win_amd64.whl
 # Linux, AMD RDNA4 with PyTorch 2.13.0 / ROCm 10.0 (experimental)
-pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.9.1/wgpkernels-1.9.1%2Brocm100-py3-none-linux_x86_64.whl
+pip install --no-deps https://github.com/deepbeepmeep/WGPKernels/releases/download/v1.10.0/wgpkernels-1.10.0%2Brocm100-py3-none-linux_x86_64.whl
 ```
 
 ## Usage
@@ -166,6 +170,13 @@ WanGP's W4A4 ConvRot path rotates each group with a signed Hadamard transform an
 The activation scales are computed for each input. The clipping fractions above are examples. Validate them
 on representative inputs. Pack from the original weights because W4A8 and NVFP4 use different encodings.
 
+For signed INT4 checkpoints, `pack_activation(X, rotation=64, terms=1)` and
+`pack_activation(X, rotation=256, terms=1)` use the signed H64 and regular H256 transforms respectively.
+Choose the transform that matches the weight layout. With `terms=2`, the result also holds the quantized
+residual. Multiply both terms by the same weights and add the bias once. On SM90 and newer,
+`pack_a8(X, rotation=64)` or `pack_a8(X, rotation=256)` provides INT8 activations with a scale per 64 values.
+The weights stay in signed INT4 storage. This path is separate from the 16-entry W4A8 codebook format.
+
 ## FP8 block-scaled linears
 
 `wgpkernels.fp8` runs FP8 (E4M3) checkpoints whose weights carry FP32 scales per 128 x 128 block (DeepGEMM's `per_block_cast_to_fp8`),
@@ -213,6 +224,16 @@ attn.load_library()
 kind = attn.kernel_kind(device)   # "fp8", "fp16" or None
 attn.vsa_attention(q_int8, k_int8, v, out, lut, count, valid, q_scale, k_scale, v_scale, sm_scale)
 ```
+
+## QTIP routed experts
+
+`wgpkernels.qtip` decodes QTIP 2-bit and 1.5-bit expert batches from their checkpoint codebooks and MMGP address tables.
+`expand` returns the decoded BF16 weights or packs signed INT8 and a scale per output channel. For SwiGLU7 experts of
+width 512 and intermediate width 2048, `prepare` rotates and packs the input once per token. The first `project`
+fuses both gate and up, SwiGLU7, H256 and INT8 packing per 256 features. The second applies each activation scale after
+256 signed INT8 products and scatters BF16 results to the original token slots. Routing, chunk size and FP32 weighting
+remain with the caller. The BF16 decode path retains the checkpoint precision. INT8 introduces a further rounding.
+The library accepts device-resident 64-row tile plans and runs on the caller's CUDA stream (SM75 and newer).
 
 ## Routed experts (GGUF MoE)
 
@@ -325,7 +346,11 @@ the loaded library or scratch budget requires the ordinary prefill path. Call `p
 for each batch, with zero pointer rows for absent experts. This reuses the packed inputs and sorted routing until
 the pass is released. Each call updates and returns the same FP32 accumulator. The final addition follows the
 per-batch slot reduction, so keep the original batch order. Keep the inputs unchanged for the lifetime of the pass.
-These operations are selected per call and leave other NVFP4 operations unchanged.
+Both tiled expert entry points default to `terms=2`. When `two_term.single_supported(device_index)` is true,
+pass `terms=1` for one activation term on each projection. This keeps the same tiled weight layout, SwiGLU7
+activation and post-down routing. It packs one set of codes and scales and omits the residual matrix products.
+The tiled kernels use 64-byte stages with XOR addressing in shared memory and two or three buffers depending on the term count.
+Long passes rank pairs in parallel using the pre-existing intermediate scratch. Routing stays stable in token and slot order.
 
 Two producers make NVFP4 activations in one pass with the bits of the passes they replace: `swiglu_quantize(h, input_scale, ...)`, from rows
 `[gate | value]` (the activation rounded as WanGP's SwiGLU rounds it, then quantized as `scaled_nvfp4_quant_v2`), and `rms_modulate_quantize(x, eps,
@@ -402,6 +427,7 @@ python -m wgpkernels.build                       # every toolkit-supported SM75+
 python -m wgpkernels.build --library ops         # SM80+ targets for activation/convolution kernels
 python -m wgpkernels.build --library fp8         # SM75+ targets for the FP8 kernels (--hip <ROCm SDK root> for RDNA4)
 python -m wgpkernels.build --library attn        # SM80+ targets for the VSA attention kernels (CUDA only)
+python -m wgpkernels.build --library qtip        # QTIP decode and routed INT8 matmul, SM75+ (CUDA only)
 python -m wgpkernels.build --library experts     # SM80+ targets for the routed experts kernels (CUDA only)
 python -m wgpkernels.build --library lmparts --work <folder>  # LM decoding parts: RTX 50 (sm_120a) and RTX 40 (sm_89) images; objects kept in <folder>
 python -m wgpkernels.build --library fp8rows     # row-scaled FP8 linears (SM120+)
